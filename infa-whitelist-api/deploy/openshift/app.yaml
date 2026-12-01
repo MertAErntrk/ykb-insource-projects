@@ -1,0 +1,93 @@
+# Deployment + Service + Route. Önce Secret yaratılır (dört IWC_ değişkeni), sonra: oc apply -f deploy/openshift/app.yaml
+#   oc create secret generic infa-whitelist-api-secrets --from-env-file=<env dosyası>
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: infa-whitelist-api
+  labels:
+    app: infa-whitelist-api
+spec:
+  # Uygulama durumsuzdur; iki pod, güncellemede kesinti olmasın diye.
+  replicas: 2
+  selector:
+    matchLabels:
+      app: infa-whitelist-api
+  template:
+    metadata:
+      labels:
+        app: infa-whitelist-api
+    spec:
+      imagePullSecrets:
+        - name: registrypullsecret
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: app
+          image: sdlc.yapikredi.com.tr/internal-docker-app/com/ykb/datawarehouse/riskdwh/infa-whitelist-api:latest
+          # Yeni build aynı etiketle gelir: oc rollout restart yeni imajı çeker.
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8080
+              name: http
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          envFrom:
+            - secretRef:
+                name: infa-whitelist-api-secrets
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: 8080
+            initialDelaySeconds: 20
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+              ephemeral-storage: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+              ephemeral-storage: 256Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: infa-whitelist-api
+  labels:
+    app: infa-whitelist-api
+spec:
+  selector:
+    app: infa-whitelist-api
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: infa-whitelist-api
+  labels:
+    app: infa-whitelist-api
+spec:
+  # host yok: küme https://infa-whitelist-api-<namespace>.<apps alan adı> adresini verir (oc get route).
+  to:
+    kind: Service
+    name: infa-whitelist-api
+  port:
+    targetPort: http
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect

@@ -1,0 +1,40 @@
+# İmaj kümede build edilir (binary build); yerel Docker gerekmez. Proje kökünden:
+#   oc apply -f deploy/openshift/build.yaml
+#   git archive -o <arşiv>.tar HEAD
+#   oc start-build infa-whitelist-api --from-archive=<arşiv>.tar --follow
+apiVersion: build.openshift.io/v1
+kind: BuildConfig
+metadata:
+  name: infa-whitelist-api
+  labels:
+    app: infa-whitelist-api
+spec:
+  runPolicy: Serial
+  source:
+    type: Binary
+    binary: {}
+  strategy:
+    type: Docker
+    dockerStrategy:
+      dockerfilePath: Dockerfile
+      pullSecret:
+        name: registrypullsecret
+  # Uygulamanın kendi imaj yeri. Buraya ASLA taban imajın adresi yazılmaz (ortak imajın üzerine yazar).
+  output:
+    to:
+      kind: DockerImage
+      name: sdlc.yapikredi.com.tr/internal-docker-app/com/ykb/datawarehouse/riskdwh/infa-whitelist-api:latest
+    pushSecret:
+      name: registrypullsecret
+  # Kota requests/limits ister.
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+      ephemeral-storage: 1Gi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+      ephemeral-storage: 4Gi
+  successfulBuildsHistoryLimit: 2
+  failedBuildsHistoryLimit: 2
