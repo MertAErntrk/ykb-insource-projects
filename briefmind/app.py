@@ -2828,19 +2828,21 @@ def uygulama_klasoru():
 
 
 def logo_ikonu():
-    """Exe yanindaki logo1.jpeg / logo.png / logo.ico (kullanici degistirebilir); yoksa veri/logo.ico. QIcon ya da None."""
+    """Paketle gelen BriefMind ikonu (veri/logo.ico, tum boyutlar); yoksa exe yanindaki eski logo dosyalari.
+    Once veri/: eski derle.bat exe yanina logo1.jpeg/logo.ico kopyaliyordu, git onlari silmez ve yeni ikonu ezerlerdi.
+    QIcon ya da None."""
+    for ad in ("logo.ico", "logo.png"):
+        yol = veri_dosyasi(ad)
+        if yol:
+            ikon = QtGui.QIcon(yol)
+            if not ikon.isNull():
+                return ikon
     for ad in ("logo1.jpeg", "logo1.jpg", "logo.png", "logo.ico", "logo1.png"):
         yol = os.path.join(uygulama_klasoru(), ad)
         if os.path.exists(yol):
             pm = QtGui.QPixmap(yol)
             if not pm.isNull():
                 return QtGui.QIcon(pm)
-    for ad in ("logo.ico", "logo.png"):         # paketle gelen BriefMind ikonu (veri/); .ico tum boyutlari tasir
-        yol = veri_dosyasi(ad)
-        if yol:
-            ikon = QtGui.QIcon(yol)
-            if not ikon.isNull():
-                return ikon
     return None
 
 
