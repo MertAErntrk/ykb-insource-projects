@@ -38,7 +38,7 @@ import not_araclari
 import outlook
 import saat
 from ayar import ayar_oku, ayar_yaz
-from gorunum import QSS, RENKLER, kart, kurum_logosu, md_to_html, svg_ikon  # noqa: F401  (md_to_html: app.md_to_html uyumu)
+from gorunum import QSS, RENKLER, kart, kurum_logosu, md_to_html, svg_ikon, veri_dosyasi  # noqa: F401  (md_to_html: app.md_to_html uyumu)
 from isler import (ArkaIs, KesintiDevamIsi, LlmTaniIsi, ParcaIsi, SoruIsi, TamamlamaIsi, YakalamaIsi,
                    YenidenOzetlemeIsi, hata_logla, kesinti_bekleyenleri, stt_saglik_testi, takvim_sorgula)
 from metin import gorunen_ad
@@ -2828,13 +2828,19 @@ def uygulama_klasoru():
 
 
 def logo_ikonu():
-    """logo1.jpeg / logo.png / logo.ico'dan ilk bulunani QIcon olarak dondurur."""
+    """Exe yanindaki logo1.jpeg / logo.png / logo.ico (kullanici degistirebilir); yoksa veri/logo.ico. QIcon ya da None."""
     for ad in ("logo1.jpeg", "logo1.jpg", "logo.png", "logo.ico", "logo1.png"):
         yol = os.path.join(uygulama_klasoru(), ad)
         if os.path.exists(yol):
             pm = QtGui.QPixmap(yol)
             if not pm.isNull():
                 return QtGui.QIcon(pm)
+    for ad in ("logo.ico", "logo.png"):         # paketle gelen BriefMind ikonu (veri/); .ico tum boyutlari tasir
+        yol = veri_dosyasi(ad)
+        if yol:
+            ikon = QtGui.QIcon(yol)
+            if not ikon.isNull():
+                return ikon
     return None
 
 
