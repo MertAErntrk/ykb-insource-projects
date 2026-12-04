@@ -38,7 +38,7 @@ import not_araclari
 import outlook
 import saat
 from ayar import ayar_oku, ayar_yaz
-from gorunum import QSS, RENKLER, kart, md_to_html, svg_ikon  # noqa: F401  (md_to_html: app.md_to_html uyumu)
+from gorunum import QSS, RENKLER, kart, kurum_logosu, md_to_html, svg_ikon  # noqa: F401  (md_to_html: app.md_to_html uyumu)
 from isler import (ArkaIs, KesintiDevamIsi, LlmTaniIsi, ParcaIsi, SoruIsi, TamamlamaIsi, YakalamaIsi,
                    YenidenOzetlemeIsi, hata_logla, kesinti_bekleyenleri, stt_saglik_testi, takvim_sorgula)
 from metin import gorunen_ad
@@ -285,6 +285,17 @@ class Pencere(QtWidgets.QMainWindow):
         v = QtWidgets.QVBoxLayout(k)
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(0)
+        logo = kurum_logosu(164, self.devicePixelRatioF())
+        if logo is not None:                    # kurum logosu beyaz alanda: lacivert yazi koyu zeminde kaybolur
+            alan = QtWidgets.QFrame(objectName="logo_alani")
+            la = QtWidgets.QHBoxLayout(alan)
+            la.setContentsMargins(18, 14, 18, 14)
+            etiket = QtWidgets.QLabel(objectName="kurum_logo")
+            etiket.setPixmap(logo)
+            etiket.setToolTip("Yapı Kredi Teknoloji")
+            etiket.setAccessibleName("Yapı Kredi Teknoloji logosu")
+            la.addWidget(etiket, 0, QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter)
+            v.addWidget(alan)
         v.addWidget(QtWidgets.QLabel("BriefMind", objectName="marka"))
         v.addWidget(QtWidgets.QLabel("Teams altyazısı → Qwen → not", objectName="marka_alt"))
         self.nav = QtWidgets.QListWidget(objectName="nav")
@@ -297,7 +308,7 @@ class Pencere(QtWidgets.QMainWindow):
         alt = QtWidgets.QHBoxLayout()
         alt.setContentsMargins(16, 10, 16, 16)
         self.nokta = QtWidgets.QLabel("●", objectName="durum_nokta")
-        self.nokta.setStyleSheet("color:#99F6E4")
+        self.nokta.setStyleSheet("color:#8FB3DA")
         self.nokta_yazi = QtWidgets.QLabel("Beklemede", objectName="durum_yazi")
         alt.addWidget(self.nokta)
         alt.addWidget(self.nokta_yazi, 1)
@@ -958,7 +969,7 @@ class Pencere(QtWidgets.QMainWindow):
         self.tepsi.show()
 
     # ================================================================== durum
-    def _durum_ayarla(self, metin, renk="#6b7280"):
+    def _durum_ayarla(self, metin, renk="#8FA3BD"):
         kisa = metin.split(" — ")[0].rstrip("…")
         self.nokta.setStyleSheet(f"color:{renk}")
         self.nokta_yazi.setText(kisa)
@@ -1382,7 +1393,7 @@ class Pencere(QtWidgets.QMainWindow):
         self._bitiriliyor = False
         self._bekleyen_belirsizler = None
         isi.olay.connect(self.olay)
-        isi.durum.connect(lambda m: self._durum_ayarla(m, "#EA580C" if "bekleniyor" in m.lower() or "görünmüyor" in m.lower() else "#14B8A6"))
+        isi.durum.connect(lambda m: self._durum_ayarla(m, "#EA580C" if "bekleniyor" in m.lower() or "görünmüyor" in m.lower() else "#34C77B"))
         isi.toplanti_bitti.connect(self._bitis_sinyali)          # belirsizleri saklar; islem finished'te
         if self._onerici is not None and hasattr(isi, "toplanti_kapandi"):
             isi.toplanti_kapandi.connect(self._toplanti_kapandi)
@@ -1735,7 +1746,7 @@ class Pencere(QtWidgets.QMainWindow):
                                                   ("Hiçbir bölüm özetlenemedi." + neden)[-800:]
                                                   + "\n\nAyarlar → 'LLM sunucusunu test et' ile bağlantıyı deneyin.")
         else:
-            self._durum_ayarla("Not hazır", "#14B8A6")
+            self._durum_ayarla("Not hazır", "#34C77B")
             self.not_bilgi.setText(f"Kaydedildi: {yol}")
         self.nav.setCurrentRow(self.SAYFA_NOT)
         self._belirsizler_goster()
@@ -2031,7 +2042,7 @@ class Pencere(QtWidgets.QMainWindow):
 
     def _parca_bitti(self, no):
         self.ilerleme.hide()
-        self._durum_ayarla(f"Parça {no} özetlendi", "#14B8A6")
+        self._durum_ayarla(f"Parça {no} özetlendi", "#34C77B")
         secili = self.g_liste.currentItem()
         self._gecmis_secildi(secili)
         for r in range(self.g_parcalar.count()):
