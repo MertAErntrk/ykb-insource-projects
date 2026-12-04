@@ -2625,6 +2625,11 @@ KESIK_CEVAP_UYARISI = ("(Uyarı: cevap uzunluk sınırında kesildi, eksik olabi
                        "bölerek yeniden sorun.)")
 
 
+def _soru_sigan(sabit_metin, cikti, pay):
+    """Soru/canli ozet girdi butcesi: pencere (en fazla SORU_GIRDI_UST) - marj - cevap - dusunme - sabit metin."""
+    return min(BAGLAM_PENCERESI, SORU_GIRDI_UST) - MARJ - cikti - pay - token_say(sabit_metin) - 200
+
+
 def toplantiya_sor(soru, bolumler, baglam, cikti=None, sira=None):
     """bolumler: [(aralik, '[ts] Kim: metin' satirlari)], kronolojik. Soruyla en ilgili bolumler baglama
     sigdigi kadar secilir (sira verilmezse kelime koku ortakligina gore; rag.hibrit_sirala sirayi verir),
@@ -2640,8 +2645,7 @@ def toplantiya_sor(soru, bolumler, baglam, cikti=None, sira=None):
         puanli = [(0, i) for i in sira if 0 <= i < len(bolumler)]
     else:
         puanli = sorted(((len(sk & kokler(metin)), i) for i, (_, metin) in enumerate(bolumler)), reverse=True)
-    sigan = (min(BAGLAM_PENCERESI, SORU_GIRDI_UST) - MARJ - cikti - pay
-             - token_say(SORU_SISTEM + baglam + soru) - 200)
+    sigan = _soru_sigan(SORU_SISTEM + baglam + soru, cikti, pay)
     secilen, tok = [], 0
     for puan, i in puanli:
         t = token_say(bolumler[i][1])
@@ -2669,6 +2673,267 @@ def toplantiya_sor(soru, bolumler, baglam, cikti=None, sira=None):
     if len(secilen) < len(bolumler):
         metin += f"\n\n(Not: {len(bolumler)} bölümden soruyla en ilgili {len(secilen)} tanesine bakıldı.)"
     return metin
+
+
+# ---------- canli asistan: simdiye kadar ozet / gec katildim ----------
+
+CANLI_BOS = "Henüz özetlenecek konuşma yok."
+CANLI_KISALTMA_NOTU = "(erken bölüm kısaltıldı)"
+CANLI_KIPLER = ("ozet", "gec")
+CANLI_SISTEM = {
+    "ozet": (
+        "Sen bir toplantı asistanısın. Sana toplantının şu ana kadarki parça özetleri ve henüz özetlenmemiş son "
+        "konuşma satırları verilecek. Kısa, maddeli bir Türkçe özet yaz: Kararlar, Açık konular, Aksiyonlar "
+        "başlıklarıyla (boş olanı yazma). Yalnızca verilen metne dayan; tahmin yürütme, uydurma.\n" + TURKCE_KURAL),
+    "gec": (
+        "Sen bir toplantı asistanısın. Toplantıya geç katılan kişiyi hızlıca yetiştireceksin. Sana toplantının şu "
+        "ana kadarki parça özetleri ve henüz özetlenmemiş son konuşma satırları verilecek. Kısa Türkçe yaz: "
+        "1) Ne konuşuldu (2-4 madde), 2) Şu an konu ne, 3) Katılandan beklenen bir şey var mı (soru, aksiyon, karar "
+        "onayı; yoksa 'Senden beklenen bir şey görünmüyor.'). Yalnızca verilen metne dayan; tahmin yürütme.\n"
+        + TURKCE_KURAL),
+}
+
+
+def _canli_ozet_metni(o):
+    """Canli parca ozeti: str ya da bolum sozlugu (ozet + kararlar/aksiyonlar/acik_sorular) -> kisa duz metin."""
+    if isinstance(o, str):
+        return o.strip()
+    if not isinstance(o, dict):
+        return str(o or "").strip()
+    satirlar = [str(o.get("ozet") or "").strip()]
+    for alan, ad in (("kararlar", "Karar"), ("aksiyonlar", "Aksiyon"), ("acik_sorular", "Açık soru")):
+        for x in o.get(alan) or []:
+            if isinstance(x, dict):
+                x = " — ".join(str(x[k]) for k in ("madde", "sorumlu", "tarih") if x.get(k))
+            if str(x).strip():
+                satirlar.append(f"{ad}: {str(x).strip()}")
+    return "\n".join(s for s in satirlar if s)
+
+
+def canli_ozet(ozetler, baglam, kip="ozet", son_satirlar="", ben="", cikti=None):
+    """Canli asistan. kip 'ozet': simdiye kadar kisa ozet; 'gec': gec katilana yetistirme (ben: katilanin adi).
+    ozetler: parca ozetleri (str ya da bolum sozlugu), kronolojik. Butce toplantiya_sor ile ayni (_soru_sigan);
+    sigmazsa EN ESKI ozetler dusurulur ve cevaba CANLI_KISALTMA_NOTU eklenir. Girdi bossa LLM cagrilmaz."""
+    if kip not in CANLI_KIPLER:
+        raise ValueError(f"bilinmeyen kip: {kip!r}")
+    parcalar = [m for m in (_canli_ozet_metni(o) for o in ozetler or []) if m]
+    son = (son_satirlar or "").strip()
+    if not parcalar and not son:
+        return CANLI_BOS
+    cikti = cikti or butce("soru")
+    pay = butce("soru_dusunme")
+    sistem = CANLI_SISTEM[kip]
+    ust = f"{baglam}\nKatılan kişi: {ben}" if kip == "gec" and ben else str(baglam or "")
+    sigan = _soru_sigan(sistem + ust, cikti, pay)
+    if son and token_say(son) > sigan // 2:             # son satirlar ozetlerin yarisindan fazlasini yemesin; sondan kirp
+        son = son[-max(300, int(sigan // 2 * 3)):]
+    sigan -= token_say(son)
+    secilen, tok, kisaldi = [], 0, False
+    for m in reversed(parcalar):                        # en yeniden eskiye; sigmayan eski ozetler duser
+        t = token_say(m)
+        if secilen and tok + t > sigan:
+            kisaldi = True
+            break
+        if t > sigan:                                   # tek ozet bile sigmiyorsa sondan kirp
+            secilen.append(m[-max(300, int(sigan * 3)):])
+            kisaldi = True
+            break
+        secilen.append(m)
+        tok += t
+    secilen.reverse()
+    icerik = "Parça özetleri (eskiden yeniye):\n" + "\n\n".join(f"- {m}" for m in secilen) if secilen else ""
+    if son:
+        icerik += ("\n\n" if icerik else "") + f"Henüz özetlenmemiş son konuşma:\n{son}"
+    istek = {"ozet": "Şu ana kadarki toplantıyı özetle.",
+             "gec": f"{ben or 'Katılan kişi'} toplantıya geç katıldı; yetiştir."}[kip]
+    mesajlar = [{"role": "system", "content": sistem},
+                {"role": "user", "content": f"{ust}\n\n{icerik}\n\nİstek: {istek}"}]
+    if pay:
+        metin, neden = sor(mesajlar, cikti + pay, effort="low", temperature=0.3)
+    else:
+        metin, neden = "", "atlandi"
+    if neden in ("length", "atlandi") or not metin.strip() or ingilizce_mi(metin):
+        metin, neden = sor(mesajlar, cikti, temperature=0.3, dusunme=False)
+    if neden == "length":
+        metin = (metin.rstrip() + "\n\n" if metin.strip() else "") + KESIK_CEVAP_UYARISI
+    if kisaldi:
+        metin += f"\n\n{CANLI_KISALTMA_NOTU}"
+    return metin
+
+
+# ---------- F5 Uret: nottan karar tablosu / Mermaid / e-posta taslagi / Jira story (yalniz metin doner) ----------
+
+URET_TURLERI = ("karar_tablosu", "mermaid", "eposta", "jira")
+URET_BOS = "Notta üretilecek içerik yok."
+URET_KARAR_YOK = "Notta karar yok."
+URET_JIRA_YOK = "Notta story'ye dönüşecek iş yok."
+URET_MERMAID_TURLERI = ("flowchart", "graph", "sequenceDiagram", "classDiagram", "stateDiagram", "erDiagram",
+                        "journey", "gantt", "pie", "mindmap", "timeline", "gitGraph", "quadrantChart")
+URET_SISTEM = {
+    "karar_tablosu": (
+        "Sen bir toplantı notu asistanısın. Verilen toplantı notundaki kararları Markdown tablo olarak yaz. "
+        "Sütunlar tam olarak: | Karar | Sahip | Tarih/Ne zaman | Kaynak |. Sahip ya da tarih notta yoksa '-' yaz. "
+        "Notta ⏱ zaman damgası varsa Kaynak sütununa onu yaz, yoksa '-'. Yalnızca tabloyu ver. Notta hiç karar "
+        f"yoksa yalnızca şunu yaz: {URET_KARAR_YOK} Yalnızca verilen nota dayan; uydurma.\n" + TURKCE_KURAL),
+    "mermaid": (
+        "Sen bir toplantı notu asistanısın. Verilen toplantı notundan toplantının akışını ya da karar ağacını "
+        "Mermaid diyagramı olarak yaz (flowchart, sequenceDiagram, gantt vb.). Yalnızca Mermaid metnini ver; "
+        "ilk satır diyagram türü olsun (ör. flowchart TD). Açıklama ya da kod çiti yazma. Düğüm etiketlerini "
+        "çift tırnak içine al. Yalnızca verilen nota dayan.\n" + TURKCE_KURAL),
+    "eposta": (
+        "Sen bir toplantı notu asistanısın. Verilen toplantı notundan katılımcılara gidecek bir e-posta taslağı "
+        "yaz: ilk satır 'Konu: ...', sonra boş satır, sonra kurumsal ve kibar bir Türkçe gövde (kısa giriş, "
+        "kararlar, aksiyonlar sorumlu ve tarihle, kapanış). Alıcı (Kime/Cc) satırı YAZMA. Yalnızca verilen nota "
+        "dayan; uydurma.\n" + TURKCE_KURAL),
+    "jira": (
+        "Sen bir toplantı notu asistanısın. Verilen toplantı notundaki aksiyonlardan Jira story taslakları yaz. "
+        "Her story için: '### Başlık: ...', sonra 'Kullanıcı olarak ... istiyorum ki ...' cümlesi, sonra "
+        "'Kabul kriterleri:' ve madde işaretli kriterler. Notta story'ye dönüşecek iş yoksa yalnızca şunu yaz: "
+        f"{URET_JIRA_YOK} Yalnızca verilen nota dayan; uydurma.\n" + TURKCE_KURAL),
+}
+URET_ISTEK = {"karar_tablosu": "Karar tablosunu üret.", "mermaid": "Mermaid diyagramını üret.",
+              "eposta": "E-posta taslağını üret.", "jira": "Jira story taslaklarını üret."}
+
+
+def _uret_kisalt(not_md, sigan):
+    """Not sigmazsa basliklar korunur, uzun bolum govdeleri (satir sonlarindan) kirpilir; sigana inene dek."""
+    oran = 1.0
+    while token_say(not_md) > sigan and oran > 0.05:
+        oran *= 0.6
+        sinir = max(200, int(sigan * 3 * oran))
+        satirlar, bolumler = not_md.split("\n"), []
+        for s in satirlar:
+            if s.lstrip().startswith("#") or not bolumler:
+                bolumler.append([s])
+            else:
+                bolumler[-1].append(s)
+        cikan = []
+        for b in bolumler:
+            govde = "\n".join(b[1:]) if b[0].lstrip().startswith("#") else "\n".join(b)
+            if len(govde) > sinir:
+                govde = govde[:sinir].rsplit("\n", 1)[0] + "\n…"
+            cikan.append((b[0] + "\n" + govde) if b[0].lstrip().startswith("#") else govde)
+        not_md = "\n".join(cikan)
+    return not_md[-int(sigan * 3):] if token_say(not_md) > sigan else not_md
+
+
+def _uret_sor(mesajlar, cikti, pay):
+    if pay:
+        metin, neden = sor(mesajlar, cikti + pay, effort="low", temperature=0.3)
+    else:
+        metin, neden = "", "atlandi"
+    if neden in ("length", "atlandi") or not metin.strip() or ingilizce_mi(metin):
+        metin, neden = sor(mesajlar, cikti, temperature=0.3, dusunme=False)
+    if neden == "length":
+        metin = (metin.rstrip() + "\n\n" if metin.strip() else "") + KESIK_CEVAP_UYARISI
+    return metin
+
+
+def _mermaid_temizle(metin):
+    m = re.search(r"```(?:mermaid)?[ \t]*\n(.*?)```", metin or "", re.S | re.I)
+    if m:
+        metin = m.group(1)
+    return (metin or "").strip()
+
+
+def _mermaid_gecerli(metin):
+    for s in metin.splitlines():
+        if s.strip() and not s.strip().startswith("%%"):
+            ilk = s.strip().split()[0].split("-")[0]
+            return any(ilk.lower() == t.lower() or ilk.lower().startswith(t.lower() + "-") for t in URET_MERMAID_TURLERI)
+    return False
+
+
+def uret(tur, not_md, baglam, cikti=None):
+    """F5 Uret: not -> karar tablosu / Mermaid / e-posta taslagi / Jira story taslagi. Yalniz metin doner (gonderme,
+    dosya yazma yok). Bos not: LLM cagrilmaz. Butce toplantiya_sor ile ayni (_soru_sigan); sigmazsa baslik korunup
+    uzun bolum govdeleri kirpilir. Mermaid: kod citi soyulur, gecersiz ilk satirda bir kez yeniden denenir."""
+    if tur not in URET_TURLERI:
+        raise ValueError(f"bilinmeyen tür: {tur!r}")
+    not_md = (not_md or "").strip()
+    if not not_md:
+        return URET_BOS
+    cikti = cikti or butce("soru")
+    pay = butce("soru_dusunme")
+    sistem = URET_SISTEM[tur]
+    ust = str(baglam or "")
+    sigan = _soru_sigan(sistem + ust + URET_ISTEK[tur], cikti, pay)
+    not_md = _uret_kisalt(not_md, sigan)
+    mesajlar = [{"role": "system", "content": sistem},
+                {"role": "user", "content": f"{ust}\n\nToplantı notu:\n{not_md}\n\nİstek: {URET_ISTEK[tur]}"}]
+    metin = _uret_sor(mesajlar, cikti, pay)
+    if tur != "mermaid":
+        return metin
+    temiz = _mermaid_temizle(metin)
+    if not _mermaid_gecerli(temiz):
+        temiz = _mermaid_temizle(_uret_sor(mesajlar, cikti, pay))
+    if not _mermaid_gecerli(temiz):
+        return "%% Uyarı: geçerli bir Mermaid diyagramı üretilemedi; model çıktısı aşağıdadır.\n%% " + \
+               temiz.replace("\n", "\n%% ")
+    return temiz
+
+
+# ---------- F1 gecmise sor: atifli "tum toplantilara sor" ----------
+
+GECMISE_SEMA = {"type": "object", "properties": {"cumleler": {"type": "array", "items": {
+    "type": "object", "properties": {"metin": {"type": "string"},
+                                     "kaynak": {"type": "array", "items": {"type": "integer"}}},
+    "required": ["metin", "kaynak"]}}}, "required": ["cumleler"]}
+GECMISE_SISTEM = (
+    "Sen bir toplantı arşivi asistanısın. Sana numaralı kaynaklar ([1], [2], …; geçmiş toplantı transkript ve not "
+    "parçaları) ve bir soru verilecek. Yalnızca verilen kaynaklara dayanarak cevap yaz; tahmin yürütme, uydurma. "
+    "Cevabı kısa cümlelere böl. Her cümle için dayandığı kaynak numaralarını \"kaynak\" listesine yaz; kaynak "
+    "numarası olmayan cümle yazma. Kaynaklarda dayanak yoksa boş liste döndür: {\"cumleler\": []}. "
+    "Yalnızca {\"cumleler\":[{\"metin\":\"...\",\"kaynak\":[1]}]} biçiminde JSON döndür.\n" + TURKCE_KURAL)
+
+
+def _gecmis_kaynak_metni(n, k):
+    return f"[{n}] {k.get('baslik', '')} — {k.get('tarih', '')} {k.get('bas', '')}-{k.get('son', '')}\n{k.get('metin', '')}"
+
+
+def gecmise_sor(soru, kaynaklar, cikti=None):
+    """Gecmis toplantilara atifli soru: {"cumleler": [{"metin", "kaynak": [n]}], "bakilan", "atilan"}.
+    Kaynaklar 1'den numaralanir; butceye (_soru_sigan) sigmayan SONDAKI kaynaklar dusurulur (bakilan = istemdeki
+    sayi). Kodda dogrulama: gecersiz numaralar ayiklanir, gecerli numarasi kalmayan cumle atilir (atilan).
+    Bozuk/kesik JSON -> cumleler [] (istisna yok). Bos kaynak: LLM cagrilmaz."""
+    bos = {"cumleler": [], "bakilan": 0, "atilan": 0}
+    kaynaklar = [k for k in (kaynaklar or []) if isinstance(k, dict)]
+    if not kaynaklar:
+        return bos
+    cikti = cikti or butce("soru")
+    sigan = _soru_sigan(GECMISE_SISTEM + soru, cikti, 0)
+    parcalar, tok = [], 0
+    for n, k in enumerate(kaynaklar, 1):
+        m = _gecmis_kaynak_metni(n, k)
+        t = token_say(m)
+        if parcalar and tok + t > sigan:
+            break
+        if t > sigan:                                 # tek kaynak bile sigmiyorsa sonundan kirp
+            m = m[-max(300, int(sigan * 3)):]
+            t = sigan
+        parcalar.append(m)
+        tok += t
+    adet = len(parcalar)
+    mesajlar = [{"role": "system", "content": GECMISE_SISTEM},
+                {"role": "user", "content": "Kaynaklar:\n\n" + "\n\n".join(parcalar) + f"\n\nSoru: {soru}"}]
+    try:
+        v = _json_tam(mesajlar, cikti, GECMISE_SEMA, temperature=0.2)
+    except (ValueError, KeyError, TypeError):      # yalniz bicim/JSON hatasi; ag/HTTP/zaman asimi yukselir
+        v = None
+    ham = v.get("cumleler") if isinstance(v, dict) else None
+    sonuc = {"cumleler": [], "bakilan": adet, "atilan": 0}
+    for c in ham if isinstance(ham, list) else []:
+        metin = str(c.get("metin") or "").strip() if isinstance(c, dict) else ""
+        kay = c.get("kaynak") if isinstance(c, dict) else None
+        gecerli = []
+        for x in kay if isinstance(kay, list) else []:
+            if isinstance(x, int) and not isinstance(x, bool) and 1 <= x <= adet and x not in gecerli:
+                gecerli.append(x)
+        if metin and gecerli:
+            sonuc["cumleler"].append({"metin": metin, "kaynak": sorted(gecerli)})
+        else:
+            sonuc["atilan"] += 1
+    return sonuc
 
 
 # ---------- arayuz: kisa sunucu testi ----------

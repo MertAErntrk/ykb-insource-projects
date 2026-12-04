@@ -241,7 +241,9 @@ class Faz1Hat(Hat):
     --stt ile yeniden cozulmus STT metni) SesServisi.klip_olayi_uret + sirali yayim uzerinden Motor.ses_olayi'na (C1).
     Konusmaci karari yalniz zamandan gelir; altyazi metni transkripte girmez. Parca isleme (LLM) saplanir.
     Yeniden kesme (devir): --stt varsa ve klibin wav'i + zarfi kayitliysa gercek (zarfin wav enerjisiyle hizalanmasi, an +- 1 sn
-    icinde en dusuk enerjili 100 ms blok, iki parca STT'ye); aksi halde Motor 'A -> B' kararina duser.
+    icinde en dusuk enerjili 100 ms blok, iki parca STT'ye); aksi halde Motor 'A -> B' kararina duser. Konusmaci
+    sinirinda coklu kesim (esikler cok_kesim / araya_kesim; karar['bol'] liste): ayni kosullarda kesim_noktalari_cok ile
+    N+1 parca, parca_sira / parca_sayisi alanlariyla.
     bitir(): son satirlar; `speaker` gosterim kurali uygulanmis hali ("Ad?" = spk_guven < 0.7; olcum.py kesin / belirsiz
     ayrimi bununla yapar), ham ad `speaker_ham`; yeniden kesilen klibin parcalari ust klibin `klip_no`'sunu tasir."""
 
@@ -279,7 +281,9 @@ class Faz1Hat(Hat):
         else:
             self.motor._isle = lambda veri, duzelt: None           # LLM yok: duzeltme/ozet atlanir
         self.motor.yeniden_kes_fn = self._yeniden_kes
-        self.servis = ses_mod.SesServisi("", olay_fn=self.motor.ses_olayi, uzun_pencere=False)
+        self.servis = ses_mod.SesServisi("", olay_fn=self.motor.ses_olayi, esikler=self.ayar.get("esikler"), uzun_pencere=False)
+        self.motor.ses_defteri_fn, self.motor.ses_sayac_fn = self.servis.etkinlik_al, self.servis.sayaclar   # isler.py ile ayni
+        self.motor.kurtar_fn = getattr(self.servis, "kurtar", None)      # K3: isler.py ile ayni (replayde halka yok: sonuc None)
         if self.ayar.get("kulaklik") in (True, False):             # pasif tespit kaydedilmedi: elle (--hoparlor)
             self.motor.ses_olayi({"tur": "kulaklik", "durum": self.ayar["kulaklik"], "guven": 1.0})
         self.uzun = None
@@ -330,10 +334,14 @@ class Faz1Hat(Hat):
     def okuma(self, an, gorunen):                                  # eski imza (Hat sozlesmesi)
         self.okuma_olayi({"bas_epoch": an, "bit_epoch": an, "gorunen": gorunen})
 
-    def _klip_olayi(self, no, kayit, segmentler, ust=None):
+    def _klip_olayi(self, no, kayit, segmentler, ust=None, parca=None, sahip=None):
         p = {"kaynak": kayit.get("akis") or "loopback", "klip_no": no, "no": None,
              "bas_epoch": kayit["bas"], "bit_epoch": kayit.get("bit") or kayit["bas"],
              "rms": kayit.get("rms") or 0.0, "zarf": kayit.get("zarf") or [], "ust_klip": ust}
+        if parca is not None:                                      # cok kesimli parca: (sira, parca sayisi)
+            p["parca_sira"], p["parca_sayisi"] = parca
+            if sahip is not None:                                  # plan sahibi (opak; ses.kes_cok gibi)
+                p["parca_sahip"] = sahip[parca[0]]
         return self.servis.klip_olayi_uret(p, segmentler)
 
     def klip(self, an, kayit, segmentler):
@@ -430,45 +438,66 @@ class Faz1Hat(Hat):
                 self.servis._tekrar_mi = gercek
 
     # --- yeniden kesme (Motor.yeniden_kes_fn): SesServisi.yeniden_kes sozlesmesi, kayitli wav + zarf uzerinde ---
-    def _yeniden_kes(self, klip_no, an):
+    def _yeniden_kes(self, klip_no, an, sahipler=None):
+        """an float: tek kesim (bool; an +- 1 sn icindeki en sessiz blok, iki parca). an liste: konusmaci sinirinda
+        coklu kesim (ses.AkisYakalayici.kes_cok sozlesmesi): gerceklesen kesim epoch'lari | [] (ya hep ya hic);
+        parcalar parca_sira / parca_sayisi tasir."""
+        coklu = isinstance(an, (list, tuple))
+        olmadi = [] if coklu else False
         stt = self.ayar.get("stt")
         kayit = self._kayit.get(klip_no)
         if stt is None or kayit is None or klip_no in self._kesilen or not self._klasor:
-            return False
+            return olmadi
         zarf = [float(z) for z in (kayit.get("zarf") or [])]
         yol = os.path.join(self._klasor, "olcum", "klipler", f"{klip_no:04d}.wav")
         if not zarf or not os.path.exists(yol):
-            return False
+            return olmadi
         ses_mod = self._modul[2]
+        bas0, bit0 = kayit["bas"], kayit.get("bit") or kayit["bas"]
         try:
             ses_ = wav_oku(yol)
-            kes = kesim_noktasi(ses_, zarf, an - kayit["bas"], ses_mod.KES_ARALIK_SN, ses_mod.KES_MIN_PARCA_SN)
-            if kes is None:
-                return False
-            (ofs, kk) = kes
-            idx = int((ofs + kk + 0.5) * 0.1 * ses_mod.ORNEK)
-            seg_a, seg_b = stt.coz(ses_[:idx]), stt.coz(ses_[idx:])
+            if coklu:
+                ofs = zarf_ofseti(ses_, zarf)
+                kes = [] if ofs is None else kesim_noktalari_cok(zarf, [float(a) - bas0 for a in an],
+                                                               ses_mod.KES_MIN_PARCA_COK_SN)
+                if not kes:
+                    return []
+                idx = [0] + [int(round((ofs * 0.1 + t) * ses_mod.ORNEK)) for t in kes] + [len(ses_)]
+            else:
+                tek = kesim_noktasi(ses_, zarf, an - bas0, ses_mod.KES_ARALIK_SN, ses_mod.KES_MIN_PARCA_SN)
+                if tek is None:
+                    return False
+                (ofs, kk) = tek
+                kes = [(kk + 0.5) * 0.1]
+                idx = [0, int((ofs + kk + 0.5) * 0.1 * ses_mod.ORNEK), len(ses_)]
+            segler = [stt.coz(ses_[a:b]) for a, b in zip(idx, idx[1:])]
         except Exception:
-            return False
-        kes_an = kayit["bas"] + (kk + 0.5) * 0.1
+            return olmadi
         self._kesilen.add(klip_no)
-        for seg, bas, bit in ((seg_a, kayit["bas"], kes_an), (seg_b, kes_an, kayit.get("bit") or kayit["bas"])):
+        sinir = [bas0] + [bas0 + t for t in kes] + [bit0]
+        for i, seg in enumerate(segler):
+            bas, bit = sinir[i], sinir[i + 1]
             self._cocuk_no += 1
             self._cocuk[self._cocuk_no] = klip_no
-            alt = dict(kayit, bas=bas, bit=bit, zarf=[])
+            # cok kesimli parca kendi zarf dilimini tasir (ses.kes_cok gibi); tek kesimde eskisi gibi bos
+            alt_zarf = zarf[int(round((bas - bas0) / 0.1)):int(round((bit - bas0) / 0.1))] if coklu else []
+            alt = dict(kayit, bas=bas, bit=bit, zarf=alt_zarf)
             if self.uzun is not None:
                 self.uzun.klip_kaydet(alt.get("akis") or "loopback", self._cocuk_no, bas, bit, alt.get("rms"), klip_no)
-            ev = self._klip_olayi(self._cocuk_no, alt, seg, ust=klip_no)
+            ev = self._klip_olayi(self._cocuk_no, alt, seg, ust=klip_no, parca=(i, len(segler)) if coklu else None,
+                                  sahip=sahipler if coklu and sahipler is not None and len(sahipler) == len(segler)
+                                  else None)
             if ev is not None:
                 self._bekleyen.append(ev)
             elif self.uzun is not None:
                 self.servis._uzun_metin(self._cocuk_no, "")
-        return True
+        return [round(bas0 + t, 3) for t in kes] if coklu else True
 
     def bitir(self):
         self._cocuklari_yay()
         self.uzun_bitir()
         self._cocuklari_yay()
+        self.motor.defter_bosalt()                                 # isler._kapat: kalan ses_dusen olaylari (bayrak 0: bos)
         self.motor.bitir()
         cikti = []
         for s in self.motor.tum_satirlar():
@@ -501,11 +530,9 @@ def olcum_adi(satir, esik=0.7):
     return ad + "?" if isinstance(g, (int, float)) and g < esik else ad
 
 
-def kesim_noktasi(ses_, zarf, an_goreli, aralik_sn, min_parca_sn):
-    """Yeniden kesme blogu: zarf (klibin sesli araliginin 100 ms RMS'leri) wav'in 100 ms RMS dizisiyle hizalanir (wav
-    on-yuk + sondaki sessizligi icerir); an_goreli (sesli baslangica gore sn) +- aralik_sn icindeki en dusuk enerjili blok.
-    Dondurur (wav icinde sesli aralik ofseti [blok], kesim blogu [sesli araliga gore]) | None (parca < min_parca_sn ya da
-    blok sessiz degil: ses.kesim_sessiz_mi)."""
+def zarf_ofseti(ses_, zarf):
+    """zarf (klibin sesli araliginin 100 ms RMS'leri) wav'in 100 ms RMS dizisiyle hizalanir (wav on-yuk + sondaki
+    sessizligi icerir). Dondurur: sesli araligin wav icinde basladigi blok | None (wav zarftan kisa ya da zarf < 2 blok)."""
     import numpy as np
     blok = 1600
     nb = len(ses_) // blok
@@ -522,6 +549,46 @@ def kesim_noktasi(ses_, zarf, an_goreli, aralik_sn, min_parca_sn):
             puan = float(np.corrcoef(w, z)[0, 1])
         if puan > en_puan:
             en_ofs, en_puan = ofs, puan
+    return en_ofs
+
+
+def kesim_noktalari_cok(zarf, anlar_goreli, min_parca_sn):
+    """Coklu yeniden kesme, kayitli zarf uzerinde (ses.AkisYakalayici.kes_cok ile ayni kurallar): her an (sn, sesli
+    baslangica gore, artan) sessiz bir blokta (ses.kesim_sessiz_mi) olmali; degilse bitisik blogun (kb-1 / kb+1; RMS'i
+    dusuk olan) merkezine kayar; her parca >= min_parca_sn. Dondurur: kesim anlari (sn; len == len(anlar_goreli)) | []
+    (herhangi bir kosul tutmazsa hicbir sey kesilmez)."""
+    import ses as ses_mod
+    z = [float(x) for x in zarf]
+    sure = len(z) * 0.1
+    out = []
+    for an in anlar_goreli:
+        an = float(an)
+        if an <= 0.0 or an >= sure:
+            return []
+        kb = int(round(an * 16000)) // 1600                        # ornek uzerinden: 3.0 // 0.1 == 29 tuzagi yok
+        if kb < len(z) and ses_mod.kesim_sessiz_mi(z[kb], z):
+            out.append(an)
+            continue
+        komsu = [k for k in (kb - 1, kb + 1) if 0 <= k < len(z) and ses_mod.kesim_sessiz_mi(z[k], z)]
+        if not komsu:
+            return []
+        out.append((min(komsu, key=lambda k: z[k]) + 0.5) * 0.1)
+    sinir = [0.0] + out + [sure]
+    if not out or any(b - a < min_parca_sn - 1e-9 for a, b in zip(sinir, sinir[1:])):
+        return []
+    return out
+
+
+def kesim_noktasi(ses_, zarf, an_goreli, aralik_sn, min_parca_sn):
+    """Yeniden kesme blogu: zarf (klibin sesli araliginin 100 ms RMS'leri) wav'in 100 ms RMS dizisiyle hizalanir (wav
+    on-yuk + sondaki sessizligi icerir); an_goreli (sesli baslangica gore sn) +- aralik_sn icindeki en dusuk enerjili blok.
+    Dondurur (wav icinde sesli aralik ofseti [blok], kesim blogu [sesli araliga gore]) | None (parca < min_parca_sn ya da
+    blok sessiz degil: ses.kesim_sessiz_mi)."""
+    import numpy as np
+    en_ofs = zarf_ofseti(ses_, zarf)
+    if en_ofs is None:
+        return None
+    z = np.asarray(zarf, dtype="float64")
     sure = len(z) * 0.1
     k0 = int(np.ceil(max(0.0, an_goreli - aralik_sn) / 0.1))
     k1 = int(min(sure, an_goreli + aralik_sn) // 0.1)

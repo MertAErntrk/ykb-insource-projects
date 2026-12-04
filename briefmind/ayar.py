@@ -43,6 +43,8 @@ SEMA = {
     "embed_url": ("str", None, None), "embed_key": ("str", None, None), "embed_boyut": ("int", 0, 65536),
     "embed_proxy": ("bool", None, None), "embed_talimat": ("bool", None, None),
     "bilgilendirme_metni": ("str", None, None),
+    "toplanti_onerisi": ("bool", None, None), "canli_asistan": ("bool", None, None),
+    "uret_menusu": ("bool", None, None), "gecmis_soru": ("bool", None, None),
 }
 _DOGRU = {"true", "evet", "1", "acik", "açık", "yes", "on"}
 _YANLIS = {"false", "hayir", "hayır", "0", "kapali", "kapalı", "no", "off"}
@@ -81,6 +83,10 @@ def varsayilanlar():
             "stt_repetition_penalty": None,   # STT servisine repetition_penalty (None: gonderilmez; A/B icin 1.1 denenir)
             "not_sablonu": "otomatik",        # toplanti davetinden (konu/metin) secilir; sabit deger o sablonu zorlar
             "birebir_taslak": False,          # birebir toplantida kisiye ozel e-posta / Jira taslagi (varsayilan kapali)
+            "toplanti_onerisi": True,         # F8: bostayken Teams toplantisi gorulunce tepside "Kayda basla?" (otomatik kayit yok)
+            "canli_asistan": True,            # F2: kayit surerken soru, "Su ana kadar ozet", "Gec katildim"
+            "uret_menusu": True,              # F5: karar tablosu / Mermaid / e-posta / Jira story taslagi (yalniz metin)
+            "gecmis_soru": True,              # F1: Gecmis'te tum toplantilara atifli soru
             "ca_bundle": ""}                  # kurum kok sertifikasi (.cer, Base64); bos: TLS dogrulamasi kapali
 
 

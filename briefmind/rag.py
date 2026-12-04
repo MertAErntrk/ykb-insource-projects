@@ -234,6 +234,34 @@ def hibrit_sirala(soru, metinler, klasor=None, olay=None):
         return kelime + [i for i in range(len(metinler)) if i not in set(kelime)], "kelime"
 
 
+def cok_sirala(soru, belgeler, aday=60, olay=None):
+    """Tum toplantilarin belgelerinde ('metin' alanli sozluk ya da duz metin) arama -> (indeks sirasi en ilgiliden,
+    yontem 'bm25' | 'hibrit' | 'bos'). BM25 tum belgelerde; embedding varsa YALNIZ ilk `aday` + soru gomulur (bellekte,
+    diske yazilmaz; vektorler() cagrilmaz), RRF ile birlestirilir. Embedding yoksa/hata verirse 'bm25'. olay: yalniz sayi/hata turu."""
+    global SON_HATA
+    if not belgeler:
+        return [], "bos"
+    metinler = [b.get("metin", "") if isinstance(b, dict) else str(b) for b in belgeler]
+    puan = bm25(soru, metinler)
+    tum = sorted(range(len(metinler)), key=lambda i: (-puan[i], i))
+    kelime = [i for i in tum if puan[i] > 0]
+    if not aktif() or not kelime:
+        return tum, "bm25"
+    adaylar = kelime[:max(1, aday)]
+    try:
+        m = gom([metinler[i] for i in adaylar])
+        q = gom([soru], sorgu=True)[0]
+        anlam = [adaylar[int(j)] for j in np.argsort(-(m @ q))]
+        SON_HATA = None
+        birlesik = rrf(adaylar, anlam)
+        return birlesik + [i for i in tum if i not in set(birlesik)], "hibrit"
+    except Exception as e:
+        SON_HATA = f"{type(e).__name__}: {str(e)[:160]}"
+        if olay:
+            olay(f"Geçmiş araması: anlamsal sıralama kullanılamadı ({type(e).__name__}); {len(adaylar)} adayla kelime araması")
+        return tum, "bm25"
+
+
 def _ilk_ayar():
     """Acilis ayari: ayar.ham_oku ile (utf-8-sig: BOM'lu config.json da okunur). Yok ya da bozuksa {}."""
     try:

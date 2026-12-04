@@ -49,6 +49,8 @@ import difflib
 import re
 from collections import OrderedDict, deque
 
+import kesim
+
 VARSAYILAN_ESIKLER = {
     "baskin": 0.60,             # baskin aday payi >= -> ad
     "ikinci": 0.25,             # ikinci aday payi < -> tek aday; >= iki aday (devir / cakisma)
@@ -103,6 +105,25 @@ VARSAYILAN_ESIKLER = {
     "devir_pay": 0.3,           # devir toleransi = R + devir_pay + MAD (bant kesisimi bunun altindaysa sirali)
     "derinlik_maks": 2,         # yeniden kesme derinligi
     "bolunemedi_guven": 0.5,    # "A -> B" / "A / B" spk_guven
+    "cok_kesim": 1,            # 1: cok turlu loopback klibi tur sinirlarinda bolunur (kesim.tur_plani; bol = liste)
+    "araya_kesim": 1,          # 1: tek kisiye yazilan klipteki kisa araya girme de ayrilir (tum sinirlar kesilmeli)
+                                # ikisi de 0: K4 oncesi davranis birebir (config.json "esikler" ile kapatilir)
+    "ses_defteri": 1,           # 1: metinsiz ses (ses_dusen / ses_bos) kaydi; loopback'te (neden != sessiz) bandina
+                                #     dusen altyazi satirini aciklar (onset'siz / +gec sayilmaz); 0: eski davranis birebir
+    "kurtarma": 1,              # 1: metinsiz sesin kurtarma istegi (kurtarma_istekleri; ses_defteri=1 de gerekir)
+    "mutabakat": 0,             # 0 (saha onayina kadar): nobet karisan_kesin 0->0.64 sn, panel goreli kapi; 1: parca kapanirken yerel L ile gecici tavanli kararlari yeniden puanla (mutabakat)
+    "yerel_L_pay_sn": 1.0,      # yerel L: arama payi (sn; sonraki paket)
+    "yerel_L_adim_sn": 0.1,     # ... arama adimi (sn)
+    "yerel_L_kazanc": 0.02,     # ... en az puan kazanci (C4 olcumu: ham kazanc 0.01-0.06; 0.1 hic tetiklemiyordu)
+    "mutabakat_min_klip": 6,    # mutabakat icin en az klip sayisi
+    "kurtarma_min_sn": 0.4,     # bundan kisa metinsiz ses kurtarilmaz
+    "kurtarma_pay": 0.5,        # kurtarma: tek kisinin bantli payi en az bu (ikinci kisi < ikinci)
+    "kurtarma_dk_tavan": 6,     # dakikada en cok bu kadar kurtarma istegi
+    "tur_kenar_sn": 0.6,        # tur plani: klip ici suresi bundan kisa ilk / son dilim komsu klibin kirintisi
+    "plan_dilim_maks": 6,       # ... bundan cok dilimli klip planlanmaz
+    "plan_en_kisa_sn": 0.6,     # ... her parca en az bu kadar
+    "plan_pencere_sn": 1.0,     # ... kesim tahmini sinira en cok bu kadar uzak sessiz kosuya oturur
+    "plan_parca_tol_sn": 0.3,   # gelen parca plandaki parcaya bu kadar yakin degilse plan uygulanmaz
     "ben_kapsama": 0.5,         # mikrofon: kullanici altyazisi payi >= -> ben
     "ben_guven": 0.95,
     "ben_zayif": 0.60,          # mikrofon: kullanici altyazisi yok -> ben, bu guven
@@ -125,6 +146,9 @@ _ODA_SOZ = {"oda", "odasi", "salon", "salonu", "room", "rooms", "konferans", "co
 _GENEL_SOZ = {"konuk", "guest", "misafir", "bilinmeyen", "unknown", "anonim", "anonymous"}
 _NUMARALI = re.compile(r"^(konusmaci|speaker|katilimci|participant|kullanici|user)( \d+)?$")
 _BOSLUK_ONCELIK = {"okuma": 1, "donuk": 2, "grup": 3}
+# kurtarma istegi en cok bu yasta (sn): ses.HALKA_SN (600; ses halkasi) - 60 pay. ses import edilmez (dongusel
+# bagimlilik); HALKA_SN degisirse burasi da degisir
+_KURTARMA_YAS_SN = 540.0
 # metin ipucu: ayirt edici sayilmayan yaygin kelimeler (ascii katli, >= 4 harf olanlar; kisalar zaten elenir)
 _DURAK = {
     "icin", "olan", "olarak", "gibi", "daha", "sonra", "once", "zaman", "nasil", "neden", "hangi", "evet", "hayir",
@@ -138,6 +162,10 @@ _DURAK = {
     "there", "here", "about", "would", "could", "should", "also", "into", "your", "they", "them", "were", "been",
 }
 _KELIME = re.compile(r"[^\W_]+(?:['’][^\W_]+)?", re.UNICODE)
+
+
+# mutabakat: L kaynakli gecici tavan nedenleri (yerel L ile yeniden puanlanabilir)
+_GECICI = frozenset(("capa_az", "L_onaysiz", "L_basamak", "L_supheli", "kurtarma"))
 
 
 def _norm(s, parantez_sil=True):
@@ -300,6 +328,12 @@ class Konusmaci:
         self._son_lb_bit = None
         self._lb = deque(maxlen=400)        # loopback klip araliklari (kapsama yokken yanki tespiti; donuk tespiti)
         self._lb_hepsi = deque(maxlen=400)  # ... yeniden kesme cocuklari dahil (satir basi aciklamasi: kesim noktasi da onset)
+        self._ses_defteri = deque(maxlen=2000)   # metinsiz ses kayitlari (ses_olayi; ses_defteri=1)
+        self._metinsiz_lb = deque(maxlen=400)    # ... satir aciklayanlar (loopback, neden != sessiz): (bas, bit)
+        self._kurtarma_anlar = deque()           # kurtarma istegi anlari (son 60 sn; kurtarma_dk_tavan)
+        self._karar_defteri = OrderedDict()      # klip_no -> {k, tamam, speaker, spk_guven, neden, kelime} (ses_defteri=1; salt rapor)
+        self._mc_deneme = 0                      # metin capasi: sonuclanan (eslesen ya da suresi dolan) klip sayisi
+        self._mc_tutan = 0                       # ... eslesen (>= 2 kelime ayni satirda) klip sayisi
         self._bekleyen = {}
         self._gec = OrderedDict()           # "?" kararli klipler: gec yeniden puanlama
         self._bol = OrderedDict()           # bol karari verilmis klipler (bolunemedi / cocuk derinligi)
@@ -310,6 +344,7 @@ class Konusmaci:
         self._son_metin_esleme = None
         self._tutarsiz = False
         self._canli = False                 # karar verilirken: cizelge canli mi (karar alani)
+        self._gecici_yok = False            # mutabakat yeniden puani: _tavan GECICI nedenli tavanlari uygulamaz
         self.kulaklik = None
         self._seg_sayisi = 0
         self._tasma = False
@@ -831,6 +866,10 @@ class Konusmaci:
             for sno, es in satir_es.items():
                 if len(es) >= 2 and (en is None or (len(es), -min(x[0] for x in es)) > (len(en), -min(x[0] for x in en))):
                     en = es
+            if self.esik["ses_defteri"] and (en is not None or (an is not None and an > rec["son"])):
+                self._mc_deneme += 1
+                if en is not None:
+                    self._mc_tutan += 1
             if en is not None:
                 n = len(kokler)
                 # klibin en ondeki (klip basina en yakin) eslesen kelimesi: yer tahmini (bas + sure * i / n) klip
@@ -1455,8 +1494,21 @@ class Konusmaci:
                         if kok not in gor:
                             gor.add(kok)
                             kokler.append(kok)
+        zarf = klip.get("zarf")
         self._bekleyen[no] = {"klip_no": no, "akis": akis, "bas": bas, "bit": bit, "ust_klip": ust,
-                              "_derinlik": derinlik, "kokler": kokler, "kelime": kelime}
+                              "_derinlik": derinlik, "kokler": kokler, "kelime": kelime,
+                              "zarf": list(zarf) if isinstance(zarf, (list, tuple)) and zarf else None,
+                              "parca_sira": klip.get("parca_sira"), "parca_sayisi": klip.get("parca_sayisi")}
+        if klip.get("atildi"):
+            self._bekleyen[no]["atildi"] = klip["atildi"]      # kapsama dokumu icin (halusinasyon); karari etkilemez
+        if klip.get("kurtarma"):
+            # kurtarma klibi (metinsiz sesin yeniden STT'si, gec gelir): onset / _lb / L ornegi (metin capasi dahil)
+            # uretmez; karari normal yoldan, tavanli ve "+kurtarma" ile cikar. Kaynak kayit karsilanmis sayilir
+            self._bekleyen[no]["kurtarma"] = True
+            kay = self._kurtarma_kaynagi(akis, klip.get("ornek_bas"), bas, bit)
+            if kay is not None:
+                kay["_kurt"] = "kurtarildi"
+            return
         if akis == "loopback" and ust is None:
             bosluk = float("inf") if self._son_lb_bit is None else bas - self._son_lb_bit
             # isinmada (capa_min'den az ornek) her klip basi izlenir: satiri bulunmayan klip sonraki capalari belirsizlestirir
@@ -1477,6 +1529,184 @@ class Konusmaci:
             if len(kokler) >= 2:
                 self._metin_bekleyen.append({"no": no, "bas": bas, "bit": bit, "kokler": kokler,
                                              "son": bit + float(self.esik["capraz_ust_sn"]) + 2.0 * self.R})
+
+    def ses_olayi(self, olay):
+        """Metinsiz ses: ses_dusen (VAD'de dusen; neden kisa | oran | sessiz | tasma) ya da ses_bos (STT bos / suzgec;
+        neden bos | suzgec). ses_defteri=0 iken hicbir sey yapmaz. Kayit sinirli (_ses_defteri); loopback ve neden !=
+        sessiz olan, bandina dusen altyazi satirini aciklar (_metinsiz_onset). Onset / L ornegi / _lb uretmez: gurultu
+        capayi kirletmesin. Ad / metin tutulmaz."""
+        if not self.esik["ses_defteri"]:
+            return
+        tur = olay.get("tur")
+        if tur not in ("ses_dusen", "ses_bos"):
+            return
+        try:
+            bas = float(olay["bas"])
+            bit = float(olay["bit"])
+        except (KeyError, TypeError, ValueError):
+            self._log("geçersiz ses olayı atlandı")
+            return
+        bit = max(bit, bas)
+        akis = olay.get("akis") or "loopback"
+        neden = olay.get("neden")
+        if tur == "ses_bos" and olay.get("kurtarma"):
+            kay = self._kurtarma_kaynagi(akis, olay.get("ornek_bas"), bas, bit)
+            if kay is not None:
+                kay["_kurt"] = "bos"           # kurtarma bos dondu: yeniden istenmez, kayip nedeni kurtarma_bos
+        self._ses_defteri.append({"tur": tur, "akis": akis, "bas": bas, "bit": bit, "sure": olay.get("sure"),
+                                  "neden": neden, "klip_no": olay.get("klip_no"), "ornek_bas": olay.get("ornek_bas"),
+                                  "ornek_bit": olay.get("ornek_bit"), "ipucu": bool(olay.get("ipucu")),
+                                  "kurtarma": bool(olay.get("kurtarma"))})
+        if akis == "loopback" and neden != "sessiz" and not olay.get("kurtarma"):   # kurtarma bos sonucu ayni sesi
+            self._metinsiz_lb.append((bas, bit))                                     # ikinci kez saymaz
+
+    def _kurtarma_kaynagi(self, akis, ornek_bas, bas, bit):
+        """Kurtarma klibinin / bos sonucunun kaynagi olan defter kaydi (ornek_bas, yoksa ayni aralik); yoksa None."""
+        for s in reversed(self._ses_defteri):
+            if s["kurtarma"] or s["akis"] != akis:
+                continue
+            if ornek_bas is not None and s["ornek_bas"] is not None:
+                if s["ornek_bas"] == ornek_bas:
+                    return s
+            elif abs(s["bas"] - bas) < 0.05 and abs(s["bit"] - bit) < 0.05:
+                return s
+        return None
+
+    def kurtarma_istekleri(self, an):
+        """Metinsiz loopback sesinden yeniden STT istenecekler: [{"akis", "ornek_bas", "ornek_bit", "bas", "bit"}].
+        Kosul: VAD'de dusen (kisa | oran) ya da ipuculu bos STT; sure >= kurtarma_min_sn; satiri gelmis olmali
+        (an >= bit + L + gec_satir_sn); bantli payda TEK kisi (>= kurtarma_pay, ikinci < ikinci) ve o kisi gercek kisi;
+        dakikada en cok kurtarma_dk_tavan; kayit basina bir kez; ses halkasindan cikmamis (yas <= _KURTARMA_YAS_SN).
+        Kurtarma ya da ses_defteri 0: []. Ad / metin donmez."""
+        e = self.esik
+        if not e["kurtarma"] or not e["ses_defteri"] or an is None:
+            return []
+        while self._kurtarma_anlar and self._kurtarma_anlar[0] <= an - 60.0:
+            self._kurtarma_anlar.popleft()
+        out = []
+        for s in self._ses_defteri:
+            if len(self._kurtarma_anlar) >= int(e["kurtarma_dk_tavan"]):
+                break
+            if s.get("_kurt") or s["akis"] != "loopback" or s["ornek_bas"] is None or s["ornek_bit"] is None:
+                continue
+            if s["tur"] == "ses_dusen":
+                if s["neden"] not in ("kisa", "oran"):
+                    continue
+            elif not s["ipucu"] or s["kurtarma"]:
+                continue
+            bas, bit = s["bas"], s["bit"]
+            sure = s["sure"] if s["sure"] is not None else bit - bas
+            if sure < e["kurtarma_min_sn"] or an < bit + self.L + float(e["gec_satir_sn"]):
+                continue
+            if an - bit > _KURTARMA_YAS_SN:
+                continue
+            # karar kodunun bantli payi (_pay; konusma zamanina L ile kaydirilmis satirlar)
+            paylar = sorted(((self._pay(kisi, bas, bit), ad) for ad, kisi in self._kisiler.items()
+                             if not kisi.ben and kisi.seg), key=lambda x: (-x[0], x[1]))
+            if not paylar or paylar[0][0] < e["kurtarma_pay"] or (len(paylar) > 1 and paylar[1][0] >= e["ikinci"]):
+                continue
+            if self.kimlik_turu(paylar[0][1]) in ("hayalet", "oda", "genel"):
+                continue
+            s["_kurt"] = "istendi"
+            self._kurtarma_anlar.append(an)
+            out.append({"akis": s["akis"], "ornek_bas": s["ornek_bas"], "ornek_bit": s["ornek_bit"], "bas": bas,
+                        "bit": bit})
+        if out:
+            self._log("kurtarma istegi", n=len(out))
+        return out
+
+    def kurtarma_iptal(self, akis, ornek_bas):
+        """Ses kurtarma istegini karsilayamadi (kurtar None): kayit bir daha istenmez. Kayit yoksa sessizce gecer."""
+        for s in self._ses_defteri:
+            if s["akis"] == akis and s["ornek_bas"] == ornek_bas and not s["kurtarma"]:
+                s["_kurt"] = "iptal"
+
+    def _kurtarma_son(self, k, karar):
+        """Kurtarma klibinin karari: yeniden kesilmez (bol -> bolunemedi), guven tavanla sinirli, neden "+kurtarma"."""
+        if karar.get("bol") is not None:
+            karar = self._bolunemedi(k["klip_no"])
+        karar = dict(karar)
+        if not karar["neden"].endswith("+kurtarma"):
+            karar["neden"] += "+kurtarma"
+        karar["spk_guven"] = round(min(karar["spk_guven"], self.esik["tavan"]), 3)
+        return karar
+
+    def _tur_dokumu(self, bas=None, bit=None):
+        """[(ad, a, b, neden)]: uzak kisilerin >= 0.6 sn altyazi turlari (konusma zamaninda); neden None: karsilandi."""
+        if not self.esik["ses_defteri"]:
+            return []
+        alt = -1e18 if bas is None else bas
+        ust = 1e18 if bit is None else bit
+        kliplar = [d for d in self._karar_defteri.values() if d["k"]["akis"] == "loopback"]
+        out = []
+        for ad, kisi in self._kisiler.items():
+            if kisi.ben or self.kimlik_turu(ad) != "kisi":
+                continue
+            for a, b in self._parcalar(kisi, alt, ust, bant=False):
+                if b - a < 0.6 or (bas is not None and b <= bas) or (bit is not None and a >= bit):
+                    continue
+                out.append((ad, a, b, self._tur_nedeni(ad, a, b, kliplar)))
+        out.sort(key=lambda x: (x[1], x[0]))
+        return out
+
+    def _tur_nedeni(self, ad, a, b, kliplar):
+        sure = b - a
+        ort = []                                 # (ortusme, kayit) loopback klipler
+        for d in kliplar:
+            o = min(b, d["k"]["bit"]) - max(a, d["k"]["bas"])
+            if o > 0:
+                ort.append((o, d))
+        for o, d in ort:
+            kisiler = [p.strip() for p in d["speaker"].split("→")]
+            if o >= 0.5 * sure and (d["kelime"] or 0) > 0 and ad in kisiler and d["k"].get("atildi") != "halusinasyon":
+                return None
+        if any(d["k"].get("atildi") == "halusinasyon" for _, d in ort):
+            return "halusinasyon"
+        if any((d["kelime"] or 0) > 0 for _, d in ort):
+            return "baska_ad"
+        en, en_o = None, 0.0
+        for s in self._ses_defteri:
+            if s["akis"] != "loopback":
+                continue
+            o = min(b, s["bit"]) - max(a, s["bas"])
+            if o > en_o:
+                en, en_o = s, o
+        if en is not None:
+            if en.get("_kurt") == "bos":
+                return "kurtarma_bos"
+            if en["tur"] == "ses_dusen":
+                if en["neden"] in ("kisa", "oran", "sessiz", "tasma"):
+                    return en["neden"]
+            elif en["kurtarma"]:
+                return "kurtarma_bos"
+            elif en["neden"] == "bos":
+                return "stt_bos"
+            elif en["neden"] == "suzgec":
+                return "suzgec"
+        return "ses_yok"
+
+    def kayip_dokumu(self, bas=None, bit=None):
+        """Transkriptte dogru kisiyle karsilanmayan uzak konusma turlari: [{"ad", "bas", "bit", "neden"}] (salt rapor;
+        ses_defteri=0 iken bos). Ad yalniz cagirana doner, log'a yazilmaz."""
+        return [{"ad": ad, "bas": a, "bit": b, "neden": n} for ad, a, b, n in self._tur_dokumu(bas, bit) if n]
+
+    def kapsama_ozeti(self, bas=None, bit=None):
+        """{"tur", "karsilanan", "oran", "nedenler": {neden: n}}; tur 0 ise oran 1.0."""
+        turlar = self._tur_dokumu(bas, bit)
+        nedenler = {}
+        for _, _, _, n in turlar:
+            if n:
+                nedenler[n] = nedenler.get(n, 0) + 1
+        kars = sum(1 for t in turlar if not t[3])
+        return {"tur": len(turlar), "karsilanan": kars, "oran": (kars / float(len(turlar))) if turlar else 1.0,
+                "nedenler": nedenler}
+
+    def sayaclar(self):
+        """Metin capasi deneme / tutma sayisi ve metinsiz ses nedeni dagilimi (ses_defteri=1)."""
+        metinsiz = {}
+        for s in self._ses_defteri:
+            metinsiz[s["neden"]] = metinsiz.get(s["neden"], 0) + 1
+        return {"metin_capa_deneme": self._mc_deneme, "metin_capa_tutan": self._mc_tutan, "metinsiz": metinsiz}
 
     def bekleyen(self, bas=None, bit=None):
         n = 0
@@ -1513,6 +1743,180 @@ class Konusmaci:
 
     def _pay(self, kisi, bas, bit, ek=0.0):
         return min(1.0, _birlesim(self._parcalar(kisi, bas, bit, ek=ek), bas, bit) / max(bit - bas, 0.05))
+
+    def _yerel_L(self, bas, bit):
+        """(L, kazanc): [bas, bit] icin yerel gecikme tahmini (saf; durum yazmaz). Pencere [min(bas, bit -
+        capraz_pencere_sn), bit] icindeki karar defteri loopback klipleri (metinli; kesilmis kokler yerine cocuklari;
+        en cok 400). Her d (+-yerel_L_pay_sn, yerel_L_adim_sn) icin S(d) = sure agirlikli ortalama baskin pay (L + d
+        kaymasiyla en buyuk kisi bantli payi). Kisi parcalari pencere icin bir kez alinir; kayma: L + d ile parcalar
+        d kadar geri kayar = klip [bas + d, bit + d] ile kesisim. kazanc = tepe belirginligi (S(d*) - en buyuk S,
+        |d - d*| >= 0.5). Az klip, kucuk kazanc, S(d*) < baskin ya da izgara ucu: (self.L, 0.0)."""
+        if self.L is None:
+            return None, 0.0
+        e = self.esik
+        a0 = min(bas, bit - float(e["capraz_pencere_sn"]))
+        kokler = {d["k"].get("ust_klip") for d in self._karar_defteri.values()}
+        kliplar = [(d["k"]["bas"], d["k"]["bit"]) for no, d in self._karar_defteri.items()
+                   if d["k"]["akis"] == "loopback" and (d["kelime"] or 0) > 0 and d["k"].get("atildi") is None
+                   and no not in self._bol and no not in kokler
+                   and d["k"]["bas"] >= a0 and d["k"]["bit"] <= bit and d["k"]["bit"] > d["k"]["bas"]]
+        kliplar = sorted(kliplar)[-400:]
+        if len(kliplar) < int(e["mutabakat_min_klip"]):
+            return self.L, 0.0
+        pay, adim = float(e["yerel_L_pay_sn"]), float(e["yerel_L_adim_sn"])
+        n = int(round(pay / adim)) if adim > 0 else 0
+        izgara = [i * adim for i in range(-n, n + 1)]
+        x0, x1 = kliplar[0][0] - pay, max(b for _, b in kliplar) + pay
+        # kisi basina birlesik parcalar + kumulatif uzunluk: kapsama(x) = (-inf, x] icindeki parca uzunlugu
+        tablolar = []
+        for kisi in self._kisiler.values():
+            if kisi.ben or not kisi.seg:
+                continue
+            bs, ss, kum = [], [], [0.0]
+            for a, b in sorted(self._parcalar(kisi, x0, x1)):
+                if bs and a <= ss[-1]:
+                    if b > ss[-1]:
+                        kum[-1] += b - ss[-1]
+                        ss[-1] = b
+                    continue
+                bs.append(a)
+                ss.append(b)
+                kum.append(kum[-1] + b - a)
+            if bs:
+                tablolar.append((bs, ss, kum))
+
+        def kapsama(t, x):
+            bs, ss, kum = t
+            i = bisect.bisect_right(bs, x)
+            if i == 0:
+                return 0.0
+            return kum[i] - max(0.0, ss[i - 1] - x)
+
+        S = [0.0] * len(izgara)
+        top_w = 0.0
+        for kb, kt in kliplar:
+            sure = max(kt - kb, 0.05)
+            top_w += kt - kb
+            ilgili = [t for t in tablolar
+                      if bisect.bisect_left(t[1], kb - pay) < bisect.bisect_right(t[0], kt + pay)]
+            if not ilgili:
+                continue
+            for j, d in enumerate(izgara):
+                en = 0.0
+                for t in ilgili:
+                    p = (kapsama(t, kt + d) - kapsama(t, kb + d)) / sure
+                    if p > en:
+                        en = p
+                S[j] += (kt - kb) * min(1.0, en)
+        S = [s / top_w for s in S]
+        tepe = max(S)
+        j = min((j for j in range(len(S)) if S[j] >= tepe - 1e-9), key=lambda j: (abs(j - n), j))
+        diger = [S[i] for i in range(len(S)) if abs(i - j) * adim >= 0.5 - 1e-9]
+        kazanc = S[j] - (max(diger) if diger else 0.0)
+        if kazanc < e["yerel_L_kazanc"] or S[j] < e["baskin"] or abs(j - n) == n:
+            return self.L, 0.0
+        return self.L + izgara[j], kazanc
+
+    def _tur_bas(self, ad, bas, bit):
+        """Klibin [bas, bit] o kisinin hangi turuna dustugu: en cok ortusen altyazi araliginin ilk zamani (None: yok)."""
+        kisi = self._kisiler.get(ad)
+        if kisi is None or not kisi.seg:
+            return None
+        en, ilk = 0.0, None
+        for a, b, seg in self._parcalar(kisi, bas, bit, segler=True):
+            o = min(b, bit) - max(a, bas)
+            if o > en:
+                en, ilk = o, seg[0]
+        return ilk
+
+    def mutabakat(self, bas, bit, hedef=None):
+        """Parca [bas, bit] kapanirken yerel L ile defterdeki GECICI tavanli kararlari yeniden puanlar ("guncelleme":
+        True, neden sonuna +mutabakat, "mutabakat": "yukselen" | "ad_degisen"). Bayrak (mutabakat / ses_defteri) 0 ya
+        da yerel L kazanci 0: []. Yalniz karar defterini gunceller; L, _canli, _L_ornek, _onsetler, _bol, _bekleyen
+        degismez (try/finally). hedef (kume): yalniz klip_no'su icinde olan kayitlar degerlendirilir, digerlerinin defteri
+        guncellenmez; None: hepsi. Kurtarma klibi ad degistiremez, yalniz ayni adla yukselir."""
+        e = self.esik
+        if not e["mutabakat"] or not e["ses_defteri"]:
+            return []
+        L_yerel, kazanc = self._yerel_L(bas, bit)
+        if not kazanc:
+            return []
+        uygun = []
+        for no, d in self._karar_defteri.items():
+            k, ad = d["k"], d["speaker"]
+            if hedef is not None and no not in hedef:
+                continue
+            if k["akis"] != "loopback" or not (k["bas"] >= bas and k["bit"] <= bit) or ad not in self._kisiler:
+                continue
+            if self.kimlik_turu(ad) in ("hayalet", "oda", "genel"):
+                continue
+            ekler = str(d["neden"] or "").split("+")
+            if ekler[0] not in ("baskin", "plan") or not set(ekler[1:]) <= _GECICI:
+                continue
+            uygun.append((k["bas"], no, d))
+        if not uygun:
+            return []
+        uygun.sort(key=lambda x: (x[0], x[1]))
+        eski_L, eski_canli, eski_gecici, eski_olay = self.L, self._canli, self._gecici_yok, self.olay_fn
+        bol_yedek = OrderedDict(self._bol)
+        out, sira = [], None
+        try:
+            self.L, self._gecici_yok, self.olay_fn = L_yerel, True, None
+            for _, no, d in uygun:
+                k, eski, taban = d["k"], d["speaker"], d["neden"].split("+")[0]
+                kayit = self._bol.get(k["ust_klip"]) if k.get("ust_klip") is not None else None
+                planli = bool(kayit and kayit.get("plan"))
+                kurt = bool(k.get("kurtarma")) or "kurtarma" in d["neden"].split("+")[1:]
+                if taban == "plan" and not planli:
+                    continue                                  # plan kaydi dusmus: plan parcasi yeniden puanlanamaz
+                karar = self._plan_karar(k, d["tamam"], kayit) if planli else None
+                if karar is None:
+                    karar = self._karar_cekirdek(k, d["tamam"])
+                if karar.get("at") or karar.get("bol") is not None or karar.get("devir"):
+                    continue
+                if karar["neden"] != taban:                   # kalici ek (ya da baska yol): dokunulmaz
+                    continue
+                yeni = karar["speaker"]
+                if yeni == eski:
+                    if karar["spk_guven"] <= d["spk_guven"]:
+                        continue
+                    tur = "yukselen"
+                else:
+                    if taban != "baskin" or planli or yeni not in self._kisiler or kurt:
+                        continue
+                    if self.kimlik_turu(yeni) in ("hayalet", "oda", "genel"):
+                        continue
+                    if (self._pay(self._kisiler[yeni], k["bas"], k["bit"]) < e["baskin"]
+                            or self._pay(self._kisiler[eski], k["bas"], k["bit"]) >= e["ikinci"]):
+                        continue
+                    if sira is None:                          # pencerede klip sirasina gore atanan tur baslangiclari
+                        sira = [[kd["k"]["bas"], n, self._tur_bas(kd["speaker"], kd["k"]["bas"], kd["k"]["bit"])]
+                                for n, kd in self._karar_defteri.items()
+                                if kd["k"]["akis"] == "loopback" and kd["k"]["bas"] >= bas
+                                and kd["k"]["bit"] <= bit and kd["speaker"] in self._kisiler]
+                        sira.sort(key=lambda x: (x[0], x[1]))
+                    tb = self._tur_bas(yeni, k["bas"], k["bit"])
+                    i = next((j for j, x in enumerate(sira) if x[1] == no), None)
+                    if tb is None or i is None:
+                        continue
+                    once = [x[2] for x in sira[:i] if x[2] is not None]
+                    sonra = [x[2] for x in sira[i + 1:] if x[2] is not None]
+                    if (once and once[-1] > tb + 1e-9) or (sonra and sonra[0] < tb - 1e-9):
+                        continue                              # tur sirasi bozulur
+                    sira[i][2] = tb
+                    tur = "ad_degisen"
+                karar = dict(karar, neden=taban + "+mutabakat", guncelleme=True, mutabakat=tur)
+                d.update(speaker=karar["speaker"], spk_guven=karar["spk_guven"], neden=karar["neden"])
+                out.append(karar)
+        finally:
+            self.L, self._canli, self._gecici_yok, self.olay_fn = eski_L, eski_canli, eski_gecici, eski_olay
+            self._bol.clear()
+            self._bol.update(bol_yedek)
+        if out:
+            self._log("mutabakat", kazanc=round(kazanc, 3), dL=round(L_yerel - eski_L, 2), uygun=len(uygun),
+                      yukselen=sum(1 for x in out if x["mutabakat"] == "yukselen"),
+                      ad_degisen=sum(1 for x in out if x["mutabakat"] == "ad_degisen"))
+        return out
 
     def _kaba_payi(self, kisi, bas, bit, sure):
         """Klibin [bas, bit], kisinin kaba bantlarina dusen payi (0-1): yavas okumada (okuma boslugunda) acilan aralik
@@ -1579,6 +1983,142 @@ class Konusmaci:
         return "?" if self.kimlik_turu(ad) == "hayalet" else ad
 
     def _karar_ver(self, k, tamam):
+        if k.get("kurtarma"):                        # kok klip degil, tur plani / yeniden kesme yok
+            return self._kurtarma_son(k, self._karar_cekirdek(k, tamam))
+        kayit = self._bol.get(k["ust_klip"]) if k.get("ust_klip") is not None else None
+        planli = bool(kayit and kayit.get("plan"))
+        if planli:
+            kr = self._plan_karar(k, tamam, kayit)
+            if kr is not None:
+                return kr
+        karar = self._karar_cekirdek(k, tamam)
+        if planli:                                   # planli parca ASLA yeniden bolunmez
+            return self.bolunemedi(k["klip_no"]) if karar.get("bol") is not None else karar
+        if (not tamam or k["akis"] != "loopback" or k.get("ust_klip") is not None
+                or karar.get("at") or not karar.get("kapsama")):
+            return karar
+        kok = karar["neden"].split("+")[0]
+        if self.esik["cok_kesim"] and kok.startswith("devir"):
+            plan = self._tur_plani(k)
+            if plan is not None:
+                return self._plan_kok(k, plan, karar, "devir_plan")
+        elif self.esik["araya_kesim"] and kok in ("baskin", "zayif") and karar["speaker"] != "?":
+            plan = self._tur_plani(k, hepsi=True)
+            if plan is not None:
+                return self._plan_kok(k, plan, karar, "araya_plan")
+        return karar
+
+    def _tur_plani(self, k, hepsi=False):
+        if k["akis"] != "loopback" or k.get("ust_klip") is not None or k["_derinlik"] != 0:
+            return None
+        zarf, bas, bit, R, e = k.get("zarf"), k["bas"], k["bit"], self.R, self.esik
+        if not zarf or abs(len(zarf) * 0.1 - (bit - bas)) > 0.15:
+            return None
+        ham = []
+        for ad, kisi in self._kisiler.items():
+            if kisi.ben or not kisi.seg:
+                continue
+            for a, b in self._parcalar(kisi, bas - R / 2.0, bit + R / 2.0, bant=False):
+                ham.append((a, b, ad))
+        return kesim.tur_plani(ham, bas, bit, zarf, R, self.MAD, float(e["devir_pay"]), kenar_sn=e["tur_kenar_sn"],
+                               dilim_maks=int(e["plan_dilim_maks"]), en_kisa=e["plan_en_kisa_sn"],
+                               pencere=e["plan_pencere_sn"], hepsi=hepsi, baskin=e["baskin"], ikinci=e["ikinci"])
+
+    def _plan_kok(self, k, plan, karar, neden):
+        """Kok klip tur planiyla bolunur (bol = kesim epoch listesi); plan kaydi parcalari adlandirmak icin saklanir.
+        Kesim yoksa (yalniz devir yolunda) eski tek kesim denenmez: devir_bolunemedi."""
+        no = k["klip_no"]
+        if not plan["kesimler"]:
+            return self.bolunemedi(no) if karar.get("bol") is not None else karar
+        a, b = plan["adlar"][:2]
+        ga, gb = self._gorunen_ad(a), self._gorunen_ad(b)
+        etiket = "?" if ga == "?" and gb == "?" else f"{ga} → {gb}"
+        g = min(self.esik["bolunemedi_guven"], karar["spk_guven"])
+        yeni = self._karar(k, etiket, g, neden, [tuple(x) for x in karar["adaylar"]], kapsama=karar["kapsama"],
+                           devir=True, bol=list(plan["kesimler"]))
+        sira = {}                                 # parca sahipleri opak sira no'suyla (ses.py tekrar suzgeci; ad gitmez)
+        yeni["bol_sahip"] = [None if p.get("sahip") is None else sira.setdefault(p["sahip"], len(sira))
+                             for p in plan["parcalar"]]
+        self._bol[no] = {"karar": dict(yeni), "_derinlik": k["_derinlik"], "adlar": (a, b), "k": k,
+                         "plan": plan["parcalar"], "geri": dict(karar, bol=None) if neden == "araya_plan" else None}
+        while len(self._bol) > 500:
+            self._bol.popitem(last=False)
+        self._log("plan", klip_no=no, neden=neden, dilim=len(plan["hedefler"]) + 1, kesim=len(plan["kesimler"]),
+                  artik=plan["artik"])
+        return yeni
+
+    def _plan_karar(self, k, tamam, kayit):
+        """Planli kok klibin parcasi plandaki sahibiyle adlandirilir; None: parca plana uymuyor (cekirdek karar verir).
+        Planli parca bol uretmez."""
+        plan = kayit["plan"]
+        if not tamam:
+            return None
+        sira = k.get("parca_sira")
+        if k.get("parca_sayisi") != len(plan) or not isinstance(sira, int) or not 0 <= sira < len(plan):
+            return None
+        p = plan[sira]
+        tol = float(self.esik["plan_parca_tol_sn"])
+        if abs(k["bas"] - p["bas"]) > tol or abs(k["bit"] - p["bit"]) > tol:
+            return None
+        pay, _btur, kapsama, tavan, ek = self._tavan(k, tamam)
+        if pay > self.esik["bosluk_pay"]:
+            return None
+        bas, bit = k["bas"], k["bit"]
+        sure = max(bit - bas, 0.05)
+        adaylar = []
+        for ad, kisi in self._kisiler.items():
+            if kisi.ben or not kisi.seg:
+                continue
+            x = _birlesim(self._parcalar(kisi, bas, bit), bas, bit) / sure
+            if x > 0:
+                adaylar.append((ad, min(1.0, x)))
+        adaylar.sort(key=lambda x: (-x[1], x[0]))
+        gor = [(self._gorunen_ad(a), x) for a, x in adaylar]
+        bg = self.esik["bolunemedi_guven"]
+        sahip = p.get("sahip")
+        if sahip is not None and sahip in self._kisiler:
+            tur = self.kimlik_turu(sahip)
+            if tur == "hayalet":
+                return self._karar(k, "?", 0.0, "plan+hayalet", gor, kapsama=kapsama, kimlik=tur)
+            if len(p["turlar"]) == 1:
+                # kendi bantli payi eksi diger kisilerin parcadaki en buyuk ham payi
+                diger = 0.0
+                for ad, kisi in self._kisiler.items():
+                    if ad != sahip and not kisi.ben and kisi.seg:
+                        diger = max(diger, _birlesim(self._parcalar(kisi, bas, bit, bant=False), bas, bit) / sure)
+                g, neden = max(bg, min(1.0, dict(adaylar).get(sahip, 0.0) - diger)), "plan"
+                # plan yalniz kesimi verir; ad guveni ayni parcaya zamanla verilecek karari (diger adaylarin bandi
+                # zaman belirsizligi w kadar genisletilmis) asamaz. Cekirdek baska kisi / iki kisi goruyorsa (kesim
+                # tur sinirina degil konusmaci ici duraklamaya oturmus ya da ayni anda konusma) tavan: "Ad?"
+                onceki = self._bol.get(k["klip_no"])
+                cek = self._karar_cekirdek(k, tamam)
+                if onceki is None:                                  # cekirdegin devir kaydi bayat kalmasin
+                    self._bol.pop(k["klip_no"], None)
+                else:
+                    self._bol[k["klip_no"]] = onceki
+                if cek.get("speaker") != sahip or str(cek.get("neden") or "").split("+")[0] != "baskin":
+                    g, neden = min(g, self.esik["tavan"]), "plan+belirsiz"
+                else:
+                    g = min(g, cek["spk_guven"])
+            else:
+                g, neden = self.esik["tavan"], "plan+kirinti"
+            if tur in ("oda", "genel"):
+                g, neden = min(g, self.esik["tavan"]), neden + "+" + tur
+            return self._karar(k, sahip, min(g, tavan), neden + ek, gor, kapsama=kapsama, kimlik=tur)
+        adl = [ad for ad, _ in p["turlar"]][:2]
+        if len(adl) < 2:
+            return None
+        a, b = adl
+        sec = self._metin_secimi(k, [a, b])
+        if sec is not None and self.kimlik_turu(sec) != "hayalet":
+            return self._karar(k, sec, min(bg, self.esik["tavan"], tavan), "plan_devir+metin", gor, kapsama=kapsama,
+                               kimlik=self.kimlik_turu(sec))
+        ga, gb = self._gorunen_ad(a), self._gorunen_ad(b)
+        etiket = "?" if ga == "?" and gb == "?" else f"{ga} → {gb}"
+        return self._karar(k, etiket, min(bg, tavan), "plan_devir", gor, kapsama=kapsama, devir=True)
+
+    def _tavan(self, k, tamam):
+        """(bosluk payi, bosluk turu, kapsama, tavan, ek neden) ; cizelge canli bayragini da gunceller."""
         bas, bit = k["bas"], k["bit"]
         sure = max(bit - bas, 0.05)
         L, R = self.L, self.R
@@ -1589,7 +2129,9 @@ class Konusmaci:
         sessiz = self._son_degisim is not None and self._lb_sure(self._son_degisim, bit) < self.esik["donuk_ses_sn"]
         self._canli = bool(kapsama and not self._donuk and (self._degisti_sonra(bas + L) or sessiz))
         tavan, tv_neden = 1.0, []
-        if len(self._L_ornek) < self.esik["capa_min"] or not any(x != "metin" for x in self._L_tur):
+        if self._gecici_yok:
+            pass            # mutabakat: L kaynakli gecici tavanlar (capa_az, L_basamak, L_supheli, L_onaysiz) yok
+        elif len(self._L_ornek) < self.esik["capa_min"] or not any(x != "metin" for x in self._L_tur):
             # isinma: en az capa_min ornek ve en az bir ZAMAN capasi (a / b / capraz); yalniz metin capalari
             # (ikincil sinyal, yavas okumada sapmali) tavani kaldirmaz
             tavan, tv_neden = self.esik["tavan"], tv_neden + ["capa_az"]
@@ -1614,6 +2156,12 @@ class Konusmaci:
         if pay > 0.0:
             tavan, tv_neden = self.esik["tavan"], tv_neden + ["bosluk"]
         ek = ("+" + "+".join(tv_neden)) if tv_neden else ""
+        return pay, btur, kapsama, tavan, ek
+
+    def _karar_cekirdek(self, k, tamam):
+        bas, bit = k["bas"], k["bit"]
+        sure = max(bit - bas, 0.05)
+        pay, btur, kapsama, tavan, ek = self._tavan(k, tamam)
         yok = pay > self.esik["bosluk_pay"]
         if k["akis"] == "mikrofon":
             return self._mik_karar(k, sure, not yok, tavan, ek, btur)
@@ -1722,7 +2270,8 @@ class Konusmaci:
         tol = max(1.5, R + self.MAD + 0.5)
         son = self._son_lb_bit if self._son_lb_bit is not None else float("-inf")
         for ilk, _kim in self._yeni_baslar(a, b):
-            if ilk - L > k["bit"] and ilk - L + tol > son:
+            if ilk - L > k["bit"] and ilk - L + tol > son and not self._metinsiz_onset(ilk, tol):
+                # metinsiz ses (STT bos / VAD'de dusen) satiri zaten aciklar: klip gelmeyecek, beklenmez
                 return True
         return False
 
@@ -1745,10 +2294,23 @@ class Konusmaci:
         baslarindan fazla (sayim=True; biri gec beliren satir ya da ayni klibe birlesmis hizli devir). O(kisi)."""
         L = self.L
         tol = max(1.5, self.R + self.MAD + 0.5)       # gecikme titremesi + okuma nicemlemesi + VAD basi
-        n_on = sum(1 for p in self._lb_hepsi if abs(p[0] + L - ilk) <= tol)
+        n_on = sum(1 for p in self._lb_hepsi if abs(p[0] + L - ilk) <= tol) + self._metinsiz_onset(ilk, tol)
         if not sayim:
             return n_on == 0
         return len(self._yeni_baslar(ilk - tol, ilk + tol)) > n_on
+
+    def _metinsiz_onset(self, ilk, tol):
+        """ilk aninda beliren satiri aciklayan metinsiz loopback sesi sayisi (bas + L, +-tol; _onsetsiz_satir ile ayni
+        olcut). Metinli bir loopback klibiyle ortusen metinsiz ses ayni sozdur, ikinci kez sayilmaz. ses_defteri=0
+        iken liste bostur: 0."""
+        if not self._metinsiz_lb:
+            return 0
+        L = self.L
+        n = 0
+        for x, y in self._metinsiz_lb:
+            if abs(x + L - ilk) <= tol and not any(p[0] < y and p[1] > x for p in self._lb_hepsi):
+                n += 1
+        return n
 
     def _yapiskan(self, k, sure):
         """Yapiskan konusmaci: cizelge canli, panel donuk degil, kisa loopback klibi ve yalniz BIR kisinin bandi klip
@@ -1931,6 +2493,7 @@ class Konusmaci:
                 yeni["guncelleme"] = True
                 del self._gec[no]
                 self._log("geç yeniden puan", klip_no=no, neden=yeni["neden"], gecikme=round(an - rec["an"], 1))
+                self._deftere(rec["k"], True, yeni)
                 out.append(yeni)
                 continue
             if yeni["speaker"] == "?" and yeni["neden"].startswith("kimse"):
@@ -1942,6 +2505,7 @@ class Konusmaci:
             yeni["guncelleme"] = True
             del self._gec[no]
             self._log("geç yeniden puan", klip_no=no, neden=yeni["neden"], gecikme=round(an - rec["an"], 1))
+            self._deftere(rec["k"], True, yeni)
             out.append(yeni)
         return out
 
@@ -1999,6 +2563,7 @@ class Konusmaci:
                 continue
             karar = self._karar_ver(k, tamam)
             hazir.append(karar)
+            self._deftere(k, tamam, karar)
             self._gec_kaydet(k, karar, an)
         for kr in hazir:
             self._bekleyen.pop(kr["klip_no"], None)
@@ -2018,15 +2583,43 @@ class Konusmaci:
         for no in sorted(self._bekleyen):
             k = self._bekleyen[no]
             tamam = self._son_okuma_bit is not None and self._son_okuma_bit >= k["bit"] + L + R
-            hazir.append(self._karar_ver(k, tamam))
+            karar = self._karar_ver(k, tamam)
+            hazir.append(karar)
+            self._deftere(k, tamam, karar)
         self._bekleyen.clear()
         self._gec.clear()
         self._metin_bekleyen = []
         return hazir
 
+    def _deftere(self, k, tamam, karar):
+        """Karar defteri (salt rapor; ses_defteri=1): kararin kopyasi klip_no ile saklanir (guncelleme eskisinin yerine
+        gecer), en cok 600. Bolme karari (bol) son karar degildir: cocuklari kaydolur. Karar sozlugune dokunmaz."""
+        if not self.esik["ses_defteri"] or karar.get("bol") is not None:
+            return
+        no = k["klip_no"]
+        self._karar_defteri[no] = {"k": k, "tamam": bool(tamam), "speaker": karar["speaker"],
+                                   "spk_guven": karar["spk_guven"], "neden": karar["neden"], "kelime": k.get("kelime")}
+        self._karar_defteri.move_to_end(no)
+        while len(self._karar_defteri) > 600:
+            self._karar_defteri.popitem(last=False)
+
     def bolunemedi(self, klip_no):
+        kayit = self._bol.get(klip_no)
+        k = kayit.get("k") if kayit is not None else None
+        karar = self._bolunemedi(klip_no)
+        if k is not None:
+            self._deftere(k, True, karar)
+        return karar
+
+    def _bolunemedi(self, klip_no):
         """bol karari verilen klip yeniden kesilemedi: "A → B", spk_guven bolunemedi_guven, sahip belirsiz."""
-        kayit = self._bol.pop(klip_no, None)
+        kayit = self._bol.get(klip_no)
+        if kayit is not None and kayit.get("plan"):
+            # planli kayit silinmez (gec gelen parcalar plandan adlandirilir); araya_plan: bugunku tek kisi karari
+            if kayit.get("geri") is not None:
+                return dict(kayit["geri"])
+        else:
+            kayit = self._bol.pop(klip_no, None)
         if kayit is None:
             return {"klip_no": klip_no, "akis": "loopback", "speaker": "?", "spk_guven": 0.0, "adaylar": [],
                     "devir": False, "cakisma": False, "at": False, "bol": None, "neden": "bilinmeyen_klip",

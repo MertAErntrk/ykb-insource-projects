@@ -34,6 +34,11 @@ BILINMEYEN_ESIK = 0.60         # ilk dilimden sonra uzak satirlarin bu payi "?" 
 SORU_AD_ESIK = 0.25            # okumalardaki satirlarin bu payi "?" adli -> ad esleme hatasi
 GECIKME_ESIK = 0.40            # aralik bulunan kliplerin bu payi L_maks'tan gec -> gecikme destekler
 HATA_SATIR = 30
+KAYIP_MIN = 10                 # yeni hukumler: bu sayidan az ornekte "veri yok"
+KISA_PAY_ESIK = 0.50           # dusen/kayip turlarin bu payi kisa+oran nedenli -> kisa soz kaybi destekler
+STT_BOS_ESIK = 0.15            # (bos+suzgec) / kapsama.tur (yoksa dusen+bos toplami) bu orani asarsa -> STT bos donus destekler
+L_ONAYSIZ_ESIK = 0.30          # uzak satirlarin bu payi spk_neden'de L_onaysiz eki tasiyorsa -> L onaysiz kaldi destekler
+KAYIP_NEDEN_YENI = ("ses", "kapsama", "kayip", "kesim", "mutabakat", "konusmaci_sayac")
 
 _ETIKET = {"destekler": "DESTEKLER", "desteklemez": "DESTEKLEMEZ", "veri yok": "VERİ YOK"}
 _AD_DURAK = frozenset(("konuk", "guest", "external", "dış", "dis", "oda", "room", "anda", "aynı", "toplantı",
@@ -405,6 +410,35 @@ def adlari_topla(maske, meta, cfg, satirlar, parca_satirlari, cizelge, olaylar, 
         if isinstance(v, str) and v:
             m = re.match(r"(?i)^[a-z]+://([^/:\s]+)", v)
             maske.adres_gizle(m.group(1) if m else v)
+    for k in _kayip_listesi(meta):                  # en sonda: eski toplantilarda K numaralari degismez
+        if isinstance(k.get("ad"), str):
+            maske.ekle(k["ad"])
+
+
+def _yeni_alanlar(meta):
+    """meta.json'daki yeni (ses defteri) alanlari -> {alan: deger}; yalniz dogru tipte olanlar."""
+    cik = {}
+    for k in KAYIP_NEDEN_YENI:
+        d = meta.get(k)
+        if (isinstance(d, list) if k == "kayip" else isinstance(d, dict)):
+            cik[k] = d
+    return cik
+
+
+def _kayip_listesi(meta):
+    d = meta.get("kayip")
+    return [k for k in d if isinstance(k, dict)] if isinstance(d, list) else []
+
+
+def _sayilar(d):
+    """{ad: sayi} -> yalniz sayisal degerler (metin sizmasin); ic ice sozlukte tek seviye."""
+    if not isinstance(d, dict):
+        return {}
+    return {str(k)[:40]: v for k, v in d.items() if _sayi(v) is not None}
+
+
+def _toplam(d):
+    return sum(_sayi(v) or 0 for v in (d or {}).values())
 
 
 # ---------------------------------------------------------------- analiz parcalari
@@ -694,6 +728,11 @@ def rapor_uret(klasor, cfg=None, ben=None, hata_log=None, dilim=None):
     if hal:
         r.yaz(f"halüsinasyon puanı (satır başına): ort {sum(hal) / len(hal):.2f}, ≥0.5 olan {sum(1 for h in hal if h >= 0.5)}")
 
+    # ---- 2b) kapsama ve kayip (yalniz meta.json'da ses defteri alanlari varsa; metin yazilmaz)
+    yeni = _yeni_alanlar(meta)
+    if yeni:
+        kapsama_ve_kayip(r, maske, meta, yeni)
+
     # ---- 3) dakika tablosu
     r.baslik(f"{dilim // 60} DK TABLO")
     sutunlar = collections.defaultdict(collections.Counter)
@@ -917,7 +956,7 @@ def rapor_uret(klasor, cfg=None, ben=None, hata_log=None, dilim=None):
          "durum": durum, "L_maks": L_maks, "L_son": L_son, "farklar": farklar, "hist": hist, "ben": ben,
          "meta": meta, "maske": maske, "ornekler": ornekler, "atilan_buyuk": atilan_buyuk, "atilan_yok": atilan_yok,
          "uzak_klipler": uzak_klipler, "dilim": dilim, "zaman": zaman, "anahtarlar": anahtarlar, "sutunlar": sutunlar,
-         "cizelge_var": dosyalar["cizelge.json"], "cfg": cfg}
+         "cizelge_var": dosyalar["cizelge.json"], "cfg": cfg, "yeni": yeni}
     r.baslik("OTOMATİK HÜKÜM (destekler / desteklemez / veri yok)")
     sonuc = hukumler(v)
     for ad, (d, ayrinti) in sonuc.items():
@@ -941,7 +980,100 @@ def hukumler(v):
             sonuc[ad] = fn(v)
         except Exception as e:                      # bir hukum digerlerini dusurmesin
             sonuc[ad] = ("veri yok", f"hesaplanamadı ({type(e).__name__})")
+    if v.get("yeni"):                               # eski toplantilarda (yeni alan yok) cikti degismez
+        for ad, fn in (("kısa söz kaybı", _h_kisa_soz), ("STT boş dönüş", _h_stt_bos), ("L onaysız kaldı", _h_L_onaysiz)):
+            try:
+                sonuc[ad] = fn(v)
+            except Exception as e:
+                sonuc[ad] = ("veri yok", f"hesaplanamadı ({type(e).__name__})")
     return sonuc
+
+
+def kapsama_ve_kayip(r, maske, meta, yeni):
+    """K1/K5 metinsiz ses defteri alanlari -> rapor bolumu. Yalniz sayi/neden/sure; ad maskeli, metin yok."""
+    r.baslik("KAPSAMA VE KAYIP (ses defteri)")
+    kap = yeni.get("kapsama")
+    if kap is not None:
+        tur, karsi = _sayi(kap.get("tur")), _sayi(kap.get("karsilanan"))
+        oran = _sayi(kap.get("oran"))
+        if oran is None and tur:
+            oran = _oran(karsi or 0, tur)
+        r.yaz("kapsama: " + ", ".join((
+            f"tur {tur:g}" if tur is not None else "tur -",
+            f"karşılanan {karsi:g}" if karsi is not None else "karşılanan -",
+            f"oran {oran * 100:.0f}%" if oran is not None else "oran -",
+            f"nedenler {_sayilar(kap.get('nedenler')) or '-'}")))
+    kayip = _kayip_listesi(meta)
+    if "kayip" in yeni:
+        neden = collections.Counter(str(k.get("neden"))[:30] for k in kayip)
+        r.yaz(f"kayıp tur {len(kayip)}" + (" (üst sınır 200: liste kırpılmış olabilir)" if len(kayip) >= 200 else "")
+              + f" | neden dağılımı {dict(neden) or '-'}")
+        kisi = collections.defaultdict(lambda: [0, 0.0])
+        for k in kayip:
+            b, t = _sayi(k.get("bas")), _sayi(k.get("bit"))
+            e = maske.etiket(k["ad"]) if isinstance(k.get("ad"), str) and k["ad"] else "?"
+            kisi[e][0] += 1
+            kisi[e][1] += max(0.0, t - b) if b is not None and t is not None else 0.0
+        for e in sorted(kisi, key=lambda x: (-kisi[x][1], x)):
+            r.yaz(f"  {e}: kayıp tur {kisi[e][0]}, kayıp süre {kisi[e][1]:.0f} sn")
+    ses = yeni.get("ses")
+    if ses is not None:
+        dusen, bos = _sayilar(ses.get("dusen")), _sayilar(ses.get("bos"))
+        kur = _sayilar(ses.get("kurtarma"))
+        r.yaz(f"ses: düşen {dusen or '-'} | boş {bos or '-'} | halüsinasyon {_sayilar({'h': ses.get('halusinasyon')}).get('h', '-')} "
+              f"| kurtarma {kur or '-'}")
+    for ad, anahtar in (("kesim (K4 yeniden kesme)", "kesim"), ("mutabakat", "mutabakat")):
+        if anahtar in yeni:
+            r.yaz(f"{ad}: {_sayilar(yeni[anahtar]) or '-'}")
+    ks = yeni.get("konusmaci_sayac")
+    if ks is not None:
+        den, tut = _sayi(ks.get("metin_capa_deneme")), _sayi(ks.get("metin_capa_tutan"))
+        r.yaz("metin çapası: " + (f"tutan {tut or 0:g}/{den:g} ({_yuzde(tut or 0, den)})" if den else "deneme yok")
+              + f" | metinsiz {_sayilar(ks.get('metinsiz')) or '-'}")
+
+
+def _h_kisa_soz(v):
+    y = v["yeni"]
+    sayi, kanit = [], []
+    dusen = _sayilar((y.get("ses") or {}).get("dusen"))
+    if _toplam(dusen) >= KAYIP_MIN:
+        k = (dusen.get("kisa") or 0) + (dusen.get("oran") or 0)
+        sayi.append(f"düşen klip {_toplam(dusen):g} içinde kısa+oran {k:g} ({_yuzde(k, _toplam(dusen))})")
+        kanit.append(k >= KAYIP_MIN and _oran(k, _toplam(dusen)) >= KISA_PAY_ESIK)
+    kayip = [str(k.get("neden")) for k in v["meta"].get("kayip") or [] if isinstance(k, dict)] if "kayip" in y else []
+    if len(kayip) >= KAYIP_MIN:
+        k = sum(1 for n in kayip if n in ("kisa", "oran"))
+        sayi.append(f"kayıp tur {len(kayip)} içinde kisa/oran nedenli {k} ({_yuzde(k, len(kayip))})")
+        kanit.append(k >= KAYIP_MIN and _oran(k, len(kayip)) >= KISA_PAY_ESIK)
+    if not sayi:
+        return "veri yok", f"düşen klip/kayıp tur az (<{KAYIP_MIN})"
+    return ("destekler" if any(kanit) else "desteklemez"), "; ".join(sayi)
+
+
+def _h_stt_bos(v):
+    y = v["yeni"]
+    ses = y.get("ses")
+    if ses is None:
+        return "veri yok", "meta.ses yok"
+    bos = _sayilar(ses.get("bos"))
+    n = (bos.get("bos") or 0) + (bos.get("suzgec") or 0)
+    tur = _sayi((y.get("kapsama") or {}).get("tur"))
+    payda = tur if tur else _toplam(_sayilar(ses.get("dusen"))) + _toplam(bos)
+    if not payda or payda < KAYIP_MIN:
+        return "veri yok", f"payda az ({payda:g}; tur ya da düşen+boş toplamı)"
+    sayi = (f"boş dönüş {bos.get('bos') or 0:g} + süzgeç {bos.get('suzgec') or 0:g} = {n:g}/{payda:g} "
+            f"({_yuzde(n, payda)}, payda {'kapsama.tur' if tur else 'düşen+boş'})")
+    return ("destekler" if n >= KAYIP_MIN and _oran(n, payda) >= STT_BOS_ESIK else "desteklemez"), sayi
+
+
+def _h_L_onaysiz(v):
+    """spk_neden'de 'L_onaysiz' eki tasiyan uzak satirlarin payi (bu veri alan yokken de var; hukum yalniz yeni alanla eklenir)."""
+    uzak = v["uzak"]
+    if len(uzak) < KAYIP_MIN:
+        return "veri yok", f"uzak satır az ({len(uzak)})"
+    n = sum(1 for s in uzak if "L_onaysiz" in str(s.get("spk_neden") or ""))
+    sayi = f"L_onaysiz ekli {n}/{len(uzak)} uzak satır ({_yuzde(n, len(uzak))})"
+    return ("destekler" if n and _oran(n, len(uzak)) >= L_ONAYSIZ_ESIK else "desteklemez"), sayi
 
 
 def _h_donuk(v):

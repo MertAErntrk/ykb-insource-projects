@@ -24,11 +24,13 @@ import os
 import subprocess
 import sys
 import threading
+import time
 
 from PyQt5 import QtCore, QtGui, QtWidgets
 
 import ayar as ayar_mod
 import isler as isler_mod
+import yakalayici as yakalayici_mod
 import llm
 import rag
 import motor as motor_mod
@@ -40,7 +42,7 @@ from gorunum import QSS, RENKLER, kart, md_to_html, svg_ikon  # noqa: F401  (md_
 from isler import (ArkaIs, KesintiDevamIsi, LlmTaniIsi, ParcaIsi, SoruIsi, TamamlamaIsi, YakalamaIsi,
                    YenidenOzetlemeIsi, hata_logla, kesinti_bekleyenleri, stt_saglik_testi, takvim_sorgula)
 from metin import gorunen_ad
-from motor import Motor
+from motor import Motor, blok_metni, nota_girer
 import terim as terim_mod
 
 
@@ -56,7 +58,9 @@ IZINLER = {
 }
 KAPANIS_YAKALAMA_SN = 35                  # yakalama kapanisi: isler.YakalamaIsi.KAPANIS_SN (30) + pay
 KAPANIS_URETIM_SN = 600                   # not / yeniden ozetleme / soru: LLM cagrisi bitene kadar en fazla bu kadar beklenir
+TEPSI_EYLEM_SN = 120                      # tepsi balonu tiklama eylemi bu kadar sn sonra gecersiz
 KAPANIS_KISA_SN = 10                      # takvim, STT testi, tani: kisa isler
+CANLI_SON_SATIR = 30                      # canli asistan: henuz ozetlenmemis son transkript satirlarindan en fazla bu kadar
 
 
 def _calisiyor(is_):
@@ -121,6 +125,15 @@ class Pencere(QtWidgets.QMainWindow):
         self._yeniden_sonuc_geldi = False
         self._parca_kilit = False            # Gecmis -> secili parcayi yeniden ozetle suruyor (ParcaIsi.finished'te acilir)
         self._soru_kilit = False             # toplantiya soru suruyor (SoruIsi.finished'te acilir)
+        self._canli_asistan = bool(self.ayar.get("canli_asistan", True))   # F2: kapaliysa widget yok, IZINLER birebir
+        self._canli_isi = None               # "Su ana kadar ozet" / "Gec katildim" (ArkaIs); ayni anda tek canli asistan isi
+        self._soru_canli = False             # soru Canli sayfadan soruldu: cevap canli_cevap'ta da gosterilir
+        self._uret_menusu = bool(self.ayar.get("uret_menusu", True))   # F5: kapaliysa dugme yok, widget agaci birebir
+        self._uret_isi = None                # 'Uret' menusu isi (ArkaIs); ayni anda tek is
+        self._uret_dlg = None                # son sonuc diyalogu (modal degil)
+        self._gecmis_soru = bool(self.ayar.get("gecmis_soru", True))   # F1: kapaliysa Gecmis sayfasi birebir eski
+        self._gecmis_soru_isi = None         # 'Tum toplantilara sor' isi (ArkaIs); ayni anda tek is
+        self._gecmis_kaynaklar = []          # son cevabin atif numarali kaynaklari (belge sozlukleri)
         self._yakalama_acik = False          # Baslat ile acildi; toplanti_bitti (thread finished SONRASI) ile kapanir
         self._bitiriliyor = False            # Bitir'e basildi, thread henuz bitmedi
         self._baslat_bekliyor = False        # takvim sorgusu / kesinti duraklatmasi bitince Baslat devam edecek
@@ -144,6 +157,10 @@ class Pencere(QtWidgets.QMainWindow):
             self.llm_tani()                  # model adi / baglam penceresi sunucudan (arka planda)
             if not self.a_ben.text().strip():
                 self._arka(outlook.kullanici_adi, bitti=self._kullanici_adi_geldi, ad="kullanici-adi")
+        self._tepsi_eylem = None             # tepsi balonuna tiklaninca: "basla" | "bitir" | None
+        self._tepsi_eylem_t = None           # eylemin belirlendigi an (time.monotonic)
+        self._onerici = self._oneri_zamanlayici = None
+        self._oneri_bekliyor = False
         self._tepsi()
         QtWidgets.QShortcut(QtGui.QKeySequence("Ctrl+Return"), self, self.ana_dugme)
         QtWidgets.QShortcut(QtGui.QKeySequence("Ctrl+1"), self, lambda: self.nav.setCurrentRow(0))
@@ -167,6 +184,60 @@ class Pencere(QtWidgets.QMainWindow):
         self._tek_atim(4000, self.kesinti_devam)                       # onceki oturumdan kalan STT kuyrugu
         if self.ayar.get("otomatik_basla"):
             self._tek_atim(500, self.baslat)
+        if self.ayar.get("toplanti_onerisi", True) and self.tepsi:       # F8: yalniz oneri, kayit kullanici tiklarsa baslar
+            self._onerici = isler_mod.ToplantiOnerici(kapa_sn=30)
+            self._oneri_zamanlayici = QtCore.QTimer(self)
+            self._oneri_zamanlayici.timeout.connect(self._oneri_tara)
+            self.tepsi.messageClicked.connect(self._tepsi_tiklandi)
+            self._oneri_zamanlayici_ayarla()
+
+    def _oneri_zamanlayici_ayarla(self):
+        """Kayit/mesgul iken oneri taramasi durur; bostayken 30 sn'de bir calisir."""
+        t = getattr(self, "_oneri_zamanlayici", None)
+        if t is None:
+            return
+        if self._durum() == "bos" and not self._kapaniyor:
+            if not t.isActive():
+                t.start(30000)
+        else:
+            t.stop()
+
+    def _oneri_tara(self):
+        """Arka planda (UIA) Teams toplanti penceresi var mi; onceki tarama bitmeden yenisi baslamaz."""
+        if self._oneri_bekliyor or self._onerici is None or self._durum() != "bos" or self._kapaniyor:
+            return
+        self._oneri_bekliyor = True
+        self._arka(yakalayici_mod.toplanti_penceresi_var, uia=True, ad="toplanti-oneri",
+                   bitti=self._oneri_sonuc, hata=lambda m: setattr(self, "_oneri_bekliyor", False))
+
+    def _oneri_sonuc(self, var):
+        self._oneri_bekliyor = False
+        if self._onerici is None or self._durum() != "bos":
+            return
+        if self._onerici.adim(bool(var), saat.simdi()):
+            self._tepsi_mesaj("Teams toplantısı algılandı — Kayda başla?", "basla")
+
+    def _tepsi_mesaj(self, metin, eylem=None, *args):
+        """Tek showMessage girisi: tiklama eylemi (messageClicked) her balonla yeniden belirlenir."""
+        self._tepsi_eylem = eylem
+        self._tepsi_eylem_t = time.monotonic()
+        if self.tepsi:
+            self.tepsi.showMessage("BriefMind", metin, *args)
+
+    def _tepsi_tiklandi(self):
+        eylem, self._tepsi_eylem = self._tepsi_eylem, None
+        t, self._tepsi_eylem_t = self._tepsi_eylem_t, None
+        if t is not None and time.monotonic() - t > TEPSI_EYLEM_SN:     # bayat balon: yok say
+            return
+        if eylem == "basla" and self._durum() == "bos":
+            self.baslat()
+        elif eylem == "bitir" and self._yakalama_suruyor() and not self._bitiriliyor:
+            self.bitir()
+
+    def _toplanti_kapandi(self):
+        """YakalamaIsi.toplanti_kapandi: pencere gitti; otomatik bitirme/Bitir zaten surmuyorsa 'Bitir?' onerisi."""
+        if self._yakalama_suruyor() and not self._bitiriliyor and not self._kapaniyor:
+            self._tepsi_mesaj("Toplantı penceresi kapandı — Bitir?", "bitir")
 
     def _tek_atim(self, ms, fn):
         """Pencereye bagli tek atimlik zamanlayici: pencere yok olunca iptal olur (QTimer.singleShot ile bagli yontem,
@@ -346,6 +417,32 @@ class Pencere(QtWidgets.QMainWindow):
         b_bilgi.setToolTip("Toplantı sohbetine yapıştırılacak 'not alınıyor' bilgilendirmesini panoya kopyalar")
         b_bilgi.clicked.connect(self.bilgilendirme_kopyala)
         sag.addWidget(b_bilgi)
+        if self._canli_asistan:
+            # F2 canli asistan: kayit surerken LLM'e simdiye kadarki parca ozetleri (+ son satirlar); sonuc asagida
+            hc = QtWidgets.QHBoxLayout()
+            self.b_canli_ozet = QtWidgets.QPushButton("Şu ana kadar özet")
+            self.b_canli_ozet.setToolTip("Toplantının şu ana kadarki kısa özeti (kurum içi LLM; kayıt sürer)")
+            self.b_canli_ozet.clicked.connect(lambda: self.canli_asistan("ozet"))
+            self.b_canli_gec = QtWidgets.QPushButton("Geç katıldım")
+            self.b_canli_gec.setToolTip("Geç katılana yetiştirme: neler konuşuldu, sizi ilgilendirenler (kurum içi LLM)")
+            self.b_canli_gec.clicked.connect(lambda: self.canli_asistan("gec"))
+            hc.addWidget(self.b_canli_ozet)
+            hc.addWidget(self.b_canli_gec)
+            sag.addLayout(hc)
+            hq = QtWidgets.QHBoxLayout()                 # soru girisi: mevcut soru_sor zincirini kullanir (ikinci LLM yolu yok)
+            self.canli_soru = QtWidgets.QLineEdit()
+            self.canli_soru.setPlaceholderText("Toplantıya soru sor…")
+            self.canli_soru.returnPressed.connect(self.canli_soru_sor)
+            self.b_canli_sor = QtWidgets.QPushButton("Sor")
+            self.b_canli_sor.clicked.connect(self.canli_soru_sor)
+            hq.addWidget(self.canli_soru, 1)
+            hq.addWidget(self.b_canli_sor)
+            sag.addLayout(hq)
+            self.canli_cevap = QtWidgets.QTextBrowser()
+            self.canli_cevap.setOpenLinks(False)
+            self.canli_cevap.setMaximumHeight(170)
+            self.canli_cevap.hide()
+            sag.addWidget(self.canli_cevap)
         sag.addWidget(QtWidgets.QLabel("Olaylar"))
         self.gunluk = QtWidgets.QPlainTextEdit()
         self.gunluk.setReadOnly(True)
@@ -448,10 +545,27 @@ class Pencere(QtWidgets.QMainWindow):
         self.b_not_uret.clicked.connect(lambda: self._not_uret())
         for b in (self.b_outlook, b_kisi, b2, self.b_duzenle, b_word, b_pdf, b_jira, b3, self.b_not_uret):
             h.addWidget(b)
+        if self._uret_menusu:
+            # F5 Uret: nottan karar tablosu / Mermaid / e-posta / Jira taslagi; yalniz metin gosterir (gonderme, yazma yok)
+            self.b_uret = QtWidgets.QToolButton()
+            self.b_uret.setText("Üret ▾")
+            self.b_uret.setToolTip("Nottan karar tablosu, Mermaid diyagram, e-posta ya da Jira story taslağı üretir (yalnız gösterir)")
+            self.b_uret.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+            self.uret_menu = QtWidgets.QMenu(self.b_uret)
+            self._uret_eylemler = {}
+            for tur in llm.URET_TURLERI:
+                eylem = self.uret_menu.addAction(self.URET_ETIKETLERI[tur])
+                eylem.triggered.connect(lambda _=False, t=tur: self.uret_baslat(t))
+                self._uret_eylemler[tur] = eylem
+            self.b_uret.setMenu(self.uret_menu)
+            self.b_uret.setEnabled(False)
+            h.addWidget(self.b_uret)
         h.addStretch(1)
         v.addLayout(h)
         return w
 
+    URET_ETIKETLERI = {"karar_tablosu": "Karar tablosu", "mermaid": "Mermaid diyagram",
+                       "eposta": "E-posta taslağı", "jira": "Jira story taslağı"}
     KISI_IPUCU = "Sorumlusu belli her kişi için yalnızca kendi işlerini içeren bir Outlook taslağı açar"
     JIRA_IPUCU = "Aksiyonları Jira 'Import from CSV' / Planner içe aktarma için CSV olarak kaydeder"
 
@@ -640,6 +754,23 @@ class Pencere(QtWidgets.QMainWindow):
         ha.addWidget(self.g_ara, 1)
         ha.addWidget(b_ara)
         v.addLayout(ha)
+        if self._gecmis_soru:
+            hs = QtWidgets.QHBoxLayout()
+            self.g_soru = QtWidgets.QLineEdit()
+            self.g_soru.setPlaceholderText("Tüm toplantılara sor (örn. test ortamı için ne kararlaştırdık?)")
+            self.g_soru.returnPressed.connect(self.gecmise_sor)
+            self.b_g_soru = QtWidgets.QPushButton("Sor", objectName="birincil")
+            self.b_g_soru.clicked.connect(self.gecmise_sor)
+            hs.addWidget(self.g_soru, 1)
+            hs.addWidget(self.b_g_soru)
+            v.addLayout(hs)
+            self.g_soru_sonuc = QtWidgets.QTextBrowser()
+            self.g_soru_sonuc.document().setDocumentMargin(12)
+            self.g_soru_sonuc.setOpenLinks(False)
+            self.g_soru_sonuc.setMaximumHeight(180)
+            self.g_soru_sonuc.anchorClicked.connect(self._gecmis_atif)
+            self.g_soru_sonuc.hide()
+            v.addWidget(self.g_soru_sonuc)
         self._arama_sonuclari = []
         h = QtWidgets.QHBoxLayout()
         self.g_liste = QtWidgets.QListWidget(objectName="liste")
@@ -749,6 +880,12 @@ class Pencere(QtWidgets.QMainWindow):
         self.a_sablon.setCurrentIndex(max(0, self.a_sablon.findData(self.ayar.get("not_sablonu", llm.SABLON_OTOMATIK))))
         self.a_sablon.setToolTip("Otomatik: davet konusu / metnindeki ipuçlarından (haftalık, karar, 1:1, çalıştay ...) "
                                  "seçilir ve Olaylar'a nedeniyle yazılır. Sabit seçim her toplantıda o şablonu kullanır.")
+        self.a_oneri = QtWidgets.QCheckBox("Toplantı algılanınca kayıt öner (tepside bildirim; yeniden başlatınca geçerli)")
+        self.a_oneri.setChecked(bool(self.ayar.get("toplanti_onerisi", True)))
+        self.a_uret = QtWidgets.QCheckBox("Üret menüsü: nottan karar tablosu, diyagram, e-posta, Jira taslağı (yeniden başlatınca geçerli)")
+        self.a_uret.setChecked(bool(self.ayar.get("uret_menusu", True)))
+        self.a_canli = QtWidgets.QCheckBox("Canlı asistan: kayıt sürerken soru, özet, geç katılım (yeniden başlatınca geçerli)")
+        self.a_canli.setChecked(bool(self.ayar.get("canli_asistan", True)))
         self.a_birebir_taslak = QtWidgets.QCheckBox("Birebir toplantıda da taslak (kişiye özel e-posta, Jira CSV)")
         self.a_birebir_taslak.setChecked(bool(self.ayar.get("birebir_taslak", False)))
         self.a_saklama = QtWidgets.QSpinBox()
@@ -786,6 +923,12 @@ class Pencere(QtWidgets.QMainWindow):
         f.addRow(self.a_duzelt)
         f.addRow(self.a_outlook)
         f.addRow(self.a_oto)
+        f.addRow(self.a_oneri)
+        f.addRow(self.a_canli)
+        f.addRow(self.a_uret)
+        self.a_gecmis_soru = QtWidgets.QCheckBox("Tüm toplantılara sor: Geçmiş sayfasında atıflı soru alanı (yeniden başlatınca geçerli)")
+        self.a_gecmis_soru.setChecked(bool(self.ayar.get("gecmis_soru", True)))
+        f.addRow(self.a_gecmis_soru)
         f.addRow(QtWidgets.QLabel("— Not —", objectName="alt_bilgi"))
         f.addRow(self.a_stt_ipucu)
         f.addRow("Not şablonu", self.a_sablon)
@@ -861,10 +1004,17 @@ class Pencere(QtWidgets.QMainWindow):
         if durum == "yeniden_ozetleniyor" and not self._yeniden_kilit and not self._parca_kilit \
                 and _calisiyor(self.kesinti_isi):
             iz["baslat"] = True
+        if durum == "yakalaniyor" and self._canli_asistan:          # F2: kayit surerken soru (tek canli asistan isi)
+            iz["sor"] = self.motor is not None and not self._canli_mesgul()
         return iz
+
+    def _canli_mesgul(self):
+        """Tek canli asistan kilidi: soru ya da canli ozet isi suruyor."""
+        return self._soru_kilit or _calisiyor(self._canli_isi)
 
     def _durum_uygula(self):
         """Durumdan dugmeleri turet (her gecisten ve her saniye cagrilir; degismeyen ayar yan etkisiz)."""
+        self._oneri_zamanlayici_ayarla()
         d = self._durum()
         self._durum_adi = d
         iz = self._izinler(d)
@@ -885,6 +1035,15 @@ class Pencere(QtWidgets.QMainWindow):
         self._tur_secici_uygula(d)
         self.b_sor.setEnabled(iz["sor"])
         self.soru.setEnabled(iz["sor"])
+        if self._uret_menusu:
+            self.b_uret.setEnabled(iz["uygula"] and bool(self.not_md) and self.motor is not None
+                                   and not _calisiyor(self._uret_isi))
+        if self._canli_asistan:
+            canli = d == "yakalaniyor" and iz["sor"]             # ayni kosul: motor bagli, canli asistan isi yok
+            self.b_canli_ozet.setEnabled(canli)
+            self.b_canli_gec.setEnabled(canli)
+            self.canli_soru.setEnabled(canli)
+            self.b_canli_sor.setEnabled(canli)
         self.b_kaydet.setEnabled(iz["kaydet"])
         return d
 
@@ -1111,6 +1270,9 @@ class Pencere(QtWidgets.QMainWindow):
         d = self._durum()
         if d == "yakalaniyor":
             return
+        self._tepsi_eylem = None                     # onceki toplantidan kalan balon eylemi yeni kayda tasinmaz
+        if self._onerici is not None:
+            self._onerici.sifirla()
         if d == "not_uretiliyor":
             self.log("Önceki toplantının notu üretiliyor; bitince yeni toplantı başlatılabilir.")
             return
@@ -1222,6 +1384,8 @@ class Pencere(QtWidgets.QMainWindow):
         isi.olay.connect(self.olay)
         isi.durum.connect(lambda m: self._durum_ayarla(m, "#EA580C" if "bekleniyor" in m.lower() or "görünmüyor" in m.lower() else "#14B8A6"))
         isi.toplanti_bitti.connect(self._bitis_sinyali)          # belirsizleri saklar; islem finished'te
+        if self._onerici is not None and hasattr(isi, "toplanti_kapandi"):
+            isi.toplanti_kapandi.connect(self._toplanti_kapandi)
         isi.hata.connect(self.yakalama_hatasi)
         isi.finished.connect(lambda isi=isi: self._yakalama_sonlandi(isi))
         isi.start()
@@ -1436,6 +1600,9 @@ class Pencere(QtWidgets.QMainWindow):
             self._yakalama_acik = False
             self._bitiriliyor = False
             self.motor = self.is_.motor if self.is_ else self.motor
+            self._tepsi_eylem = None                  # kayit bitti: "bitir" eylemi bayat
+            if self._onerici is not None:             # ayni pencere icin hemen yeniden oneri yok (kapa_sn yok olunca kurulur)
+                self._onerici.bitti(saat.simdi())
             if self.motor is None:                    # yakalama motor kurulamadan coktu: sifirla, tekrar denenebilsin
                 self.ilerleme.hide()
                 self._durum_ayarla("Yakalama başlatılamadı", "#DC2626")
@@ -1449,7 +1616,7 @@ class Pencere(QtWidgets.QMainWindow):
             return
         self._durum_ayarla("Toplantı bitti — not üretiliyor", "#EA580C")
         if self.tepsi and kaynak == "canli":
-            self.tepsi.showMessage("BriefMind", "Toplantı bitti — not üretiliyor.")
+            self._tepsi_mesaj("Toplantı bitti — not üretiliyor.")
         self._not_uret()
         self._durum_uygula()
 
@@ -1927,6 +2094,8 @@ class Pencere(QtWidgets.QMainWindow):
                           "context": self.a_context.value(),
                           "otobitir": self.a_otobitir.value(), "duzelt": self.a_duzelt.isChecked(),
                           "outlook": self.a_outlook.isChecked(), "otomatik_basla": self.a_oto.isChecked(),
+                          "toplanti_onerisi": self.a_oneri.isChecked(), "canli_asistan": self.a_canli.isChecked(),
+                          "uret_menusu": self.a_uret.isChecked(), "gecmis_soru": self.a_gecmis_soru.isChecked(),
                           "kaynak": "ses", "stt_url": self.a_stt.text().strip(),
                           "stt_model": self.a_stt_model.text().strip(), "stt_key": self.a_stt_key.text().strip(),
                           "mikrofon_modu": "otomatik", "ben": self.a_ben.text().strip(),
@@ -1995,7 +2164,7 @@ class Pencere(QtWidgets.QMainWindow):
         self._altyazi_popup = k
         k.show()
         if self.tepsi:
-            self.tepsi.showMessage("BriefMind", "Teams'te altyazıyı aç: Alt+Shift+C", QtWidgets.QSystemTrayIcon.Information, 8000)
+            self._tepsi_mesaj("Teams'te altyazıyı aç: Alt+Shift+C", None, QtWidgets.QSystemTrayIcon.Information, 8000)
 
     def stt_test(self):
         """Servis ayakta mi — ayarlar sayfasindan tek tikla (ag istegi arka planda; arayuz donmaz)."""
@@ -2166,6 +2335,9 @@ class Pencere(QtWidgets.QMainWindow):
             return
         self.cevap.show()
         self.cevap.setHtml("<p>Cevap hazırlanıyor…</p>")
+        if self._soru_canli:
+            self.canli_cevap.show()
+            self.canli_cevap.setHtml("<p>Cevap hazırlanıyor…</p>")
         self._soru_isi = SoruIsi(self.motor, soru)
         self._soru_isi.bitti.connect(self._cevap_geldi)
         self._soru_kilit = True
@@ -2173,12 +2345,101 @@ class Pencere(QtWidgets.QMainWindow):
         self._soru_isi.start()
         self._durum_uygula()
 
+    def canli_soru_sor(self):
+        """F2: Canli sayfadan soru. Mevcut soru_sor zincirini (SoruIsi) kullanir; cevap canli_cevap'ta da gosterilir."""
+        if not self._canli_asistan:
+            return
+        soru = self.canli_soru.text().strip()
+        if not soru or self._durum() != "yakalaniyor" or not self._izinler()["sor"]:
+            return
+        self.soru.setText(soru)
+        self.canli_soru.clear()
+        self._soru_canli = True
+        self.soru_sor()
+        if not self._soru_kilit:                 # soru_sor baslatmadiysa bayrak takili kalmasin
+            self._soru_canli = False
+
+    def canli_asistan(self, kip):
+        """F2: kayit surerken 'Su ana kadar ozet' (kip 'ozet') / 'Gec katildim' (kip 'gec'). ArkaIs'te llm.canli_ozet;
+        yakalama ipligi ve Bitir bloklanmaz. Sonuc geldiginde kayit bittiyse ya da yakalama/motor degistiyse atilir."""
+        if not self._canli_asistan or self._durum() != "yakalaniyor" or not self._izinler()["sor"]:
+            return
+        m, yakalama = self.motor, self.is_
+        ozetler = [self._canli_ozetler[k] for k in sorted(self._canli_ozetler)]
+        son = blok_metni([s for s in list(m.mevcut) if nota_girer(s)][-CANLI_SON_SATIR:])
+        ben = (self.ayar.get("ben") or "").strip()
+        self.canli_cevap.show()
+        self.canli_cevap.setHtml("<p>Hazırlanıyor…</p>")
+        isi = ArkaIs(lambda: llm.canli_ozet(ozetler, m.baglam(), kip, son_satirlar=son, ben=ben), ad="canli-asistan")
+        isi.bitti.connect(lambda sonuc: self._canli_geldi(sonuc, m, yakalama))
+        isi.hata.connect(lambda mesaj: self._canli_geldi(f"Cevap alınamadı: {mesaj}", m, yakalama))
+        isi.finished.connect(self._durum_uygula)
+        self._canli_isi = isi
+        isi.start()
+        self.log("Canlı asistan: " + ("özet" if kip == "ozet" else "geç katılım özeti") + " hazırlanıyor")
+        self._durum_uygula()
+
+    def _canli_geldi(self, metin, m, yakalama):
+        if not (self._yakalama_acik and not self._bitiriliyor and self._durum() == "yakalaniyor" and self.is_ is yakalama and self.motor is m):
+            self.log("Canlı asistan: kayıt bitti / toplantı değişti, sonuç gösterilmedi")
+            return
+        self.canli_cevap.show()
+        self.canli_cevap.setHtml(md_to_html(str(metin or "")))
+
+    def uret_baslat(self, tur):
+        """F5: gorunen toplantinin notundan `tur` taslagi (ArkaIs'te llm.uret). Tek is; toplanti/not degisirse sonuc atilir.
+        Yalniz diyalog + panoya kopya: e-posta gonderilmez, Outlook/COM acilmaz, dosya yazilmaz, Jira'ya yazilmaz."""
+        if not self._uret_menusu or tur not in llm.URET_TURLERI or _calisiyor(self._uret_isi):
+            return
+        m, md = self.motor, self.not_md
+        if not md or m is None or not self._izinler()["uygula"]:
+            return
+        etiket = self.URET_ETIKETLERI[tur]
+        self.log(f"Üret: {etiket} hazırlanıyor")
+        self._uret_isi = self._arka(lambda: llm.uret(tur, md, m.baglam()), bitti=lambda s: self._uret_geldi(s, tur, m, md),
+                                    hata=lambda mesaj: self.log(f"✖ Üret: {mesaj}"), ad="uret")
+        self._uret_isi.finished.connect(self._durum_uygula)
+        self._durum_uygula()
+
+    def _uret_geldi(self, metin, tur, m, md):
+        if self.motor is not m or self.not_md != md:
+            self.log("Üret: toplantı değişti, sonuç gösterilmedi")
+            return
+        if self._uret_dlg is not None:
+            self._uret_dlg.close()
+        d = self._uret_dlg = QtWidgets.QDialog(self)
+        d.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+        d.setWindowTitle(f"Üret — {self.URET_ETIKETLERI[tur]}")
+        d.resize(720, 460)
+        v = QtWidgets.QVBoxLayout(d)
+        t = QtWidgets.QPlainTextEdit()
+        t.setReadOnly(True)
+        if tur in ("karar_tablosu", "mermaid"):
+            t.setFont(QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.FixedFont))
+        t.setPlainText(str(metin or ""))
+        v.addWidget(t, 1)
+        hb = QtWidgets.QHBoxLayout()
+        b_kopya = QtWidgets.QPushButton("Panoya kopyala", objectName="birincil")
+        b_kopya.clicked.connect(lambda: QtWidgets.QApplication.clipboard().setText(t.toPlainText()))
+        b_kapat = QtWidgets.QPushButton("Kapat")
+        b_kapat.clicked.connect(d.close)
+        hb.addStretch(1)
+        hb.addWidget(b_kopya)
+        hb.addWidget(b_kapat)
+        v.addLayout(hb)
+        d.destroyed.connect(lambda *_: setattr(self, "_uret_dlg", None) if self._uret_dlg is d else None)
+        d.show()
+
     def _soru_sonlandi(self):
         self._soru_kilit = False
+        self._soru_canli = False
         self._durum_uygula()
 
     def _cevap_geldi(self, metin):
         self.cevap.setHtml(md_to_html(metin))
+        if self._soru_canli:
+            self.canli_cevap.show()
+            self.canli_cevap.setHtml(md_to_html(metin))
         self._durum_uygula()
 
     def kisiye_ozel_eposta(self):
@@ -2284,6 +2545,69 @@ class Pencere(QtWidgets.QMainWindow):
             return
         self.log(f"{n} aksiyon CSV'ye yazıldı: {yol} (Jira: Import from CSV; Planner: Excel'den içe aktar)")
 
+    GECMIS_SORU_KAYNAK = 12          # F1: siralamadan LLM'e giden en iyi belge sayisi
+
+    def gecmise_sor(self):
+        """F1: tum toplantilara atifli soru. ArkaIs'te gecmis_belgeleri -> rag.cok_sirala -> ilk GECMIS_SORU_KAYNAK ->
+        llm.gecmise_sor. Tek is; calisirken ikinci tiklama is baslatmaz. Log'a yalniz sayilar."""
+        if not self._gecmis_soru or _calisiyor(self._gecmis_soru_isi):
+            return
+        soru = self.g_soru.text().strip()
+        if not soru:
+            return
+        n = self.GECMIS_SORU_KAYNAK
+
+        def is_():
+            belgeler = not_araclari.gecmis_belgeleri()
+            sira, yontem = rag.cok_sirala(soru, belgeler)
+            kaynaklar = [belgeler[i] for i in list(sira)[:n]]
+            return kaynaklar, yontem, llm.gecmise_sor(soru, kaynaklar)
+        self.g_soru_sonuc.show()
+        self.g_soru_sonuc.setHtml("<p>Toplantılar taranıyor…</p>")
+        self.b_g_soru.setEnabled(False)
+        self._gecmis_soru_isi = self._arka(is_, bitti=self._gecmis_soru_geldi, hata=self._gecmis_soru_hata,
+                                           ad="gecmis-soru")
+        self._gecmis_soru_isi.finished.connect(lambda: self.b_g_soru.setEnabled(True))
+
+    def _gecmis_soru_hata(self, mesaj):
+        self.log("✖ Geçmiş soru: " + mesaj.split(":", 1)[0])
+        self.g_soru_sonuc.setHtml("<p>Soru yanıtlanamadı.</p>")
+
+    def _gecmis_soru_geldi(self, sonuc):
+        import html as _h
+        kaynaklar, yontem, cevap = sonuc
+        self._gecmis_kaynaklar = list(kaynaklar)
+        self.log(f"geçmiş soru: bakilan={cevap.get('bakilan', 0)} atilan={cevap.get('atilan', 0)} yontem={yontem}")
+        parcalar = []
+        for c in cevap.get("cumleler") or []:
+            atif = []
+            for no in c.get("kaynak") or []:
+                if not isinstance(no, int) or not 1 <= no <= len(kaynaklar):
+                    continue
+                k = kaynaklar[no - 1]
+                etiket = " · ".join(x for x in (str(k.get("baslik", "")), str(k.get("tarih", "")), str(k.get("bas", ""))) if x)
+                atif.append(f"<a href='gk:{no - 1}'>[{_h.escape(etiket)}]</a>")
+            parcalar.append(f"<p>{_h.escape(str(c.get('metin', '')))} {' '.join(atif)}</p>")
+        self.g_soru_sonuc.setHtml("".join(parcalar) or "<p>Kayıtlarda dayanak bulunamadı.</p>")
+
+    def _gecmis_atif(self, url):
+        u = url.toString()
+        if not u.startswith("gk:"):
+            return
+        try:
+            k = self._gecmis_kaynaklar[int(u[3:])]
+        except (ValueError, IndexError):
+            return
+        if k.get("tur") == "not":
+            for i in range(self.g_liste.count()):                 # not kaynagi: Notu 'Not' sayfasinda ac yolu
+                if self.g_liste.item(i).data(QtCore.Qt.UserRole) == k["klasor"]:
+                    self.g_liste.setCurrentRow(i)
+                    self.gecmis_not()
+                    return
+            QtWidgets.QMessageBox.information(self, "Kaynak", "Bu toplantı Geçmiş listesinde bulunamadı.")
+            return
+        self._transkript_goster(k["klasor"], k.get("bas", ""), f"{k.get('tarih', '')} — {k.get('baslik', '')}")
+
     def gecmiste_ara(self):
         import html as _h
         sorgu = self.g_ara.text().strip()
@@ -2307,6 +2631,8 @@ class Pencere(QtWidgets.QMainWindow):
         adaylar = [("yakalama", self.is_, KAPANIS_YAKALAMA_SN), ("not", self.tamamla, KAPANIS_URETIM_SN),
                    ("yeniden özetleme", self.yeniden, KAPANIS_URETIM_SN), ("parça", self.parca_isi, KAPANIS_URETIM_SN),
                    ("soru", self._soru_isi, KAPANIS_URETIM_SN), ("ses kuyruğu", self.kesinti_isi, KAPANIS_URETIM_SN),
+                   ("canlı asistan", self._canli_isi, KAPANIS_URETIM_SN),
+                   ("üret", self._uret_isi, KAPANIS_URETIM_SN), ("geçmişe soru", self._gecmis_soru_isi, KAPANIS_URETIM_SN),
                    ("LLM tanısı", self._llm_tani_isi, KAPANIS_KISA_SN), ("takvim", self._takvim_isi, KAPANIS_KISA_SN),
                    ("STT testi", self._stt_test_isi, KAPANIS_KISA_SN)]
         adaylar += [("arka iş", i, KAPANIS_KISA_SN) for i in self._arka_isler]
@@ -2514,7 +2840,7 @@ def duman_testi(pencere):
     kontrol("pencere kuruldu", isinstance(pencere, QtWidgets.QMainWindow) and pencere.sayfalar.count() == 4)
     kontrol("durum makinesi: bos", pencere._durum() == "bos" and pencere.b_ana.isEnabled(), pencere._durum())
     for ad in ("konusmaci", "stt", "ses", "saat", "terim", "duzelt", "kelime", "rag", "motor", "llm", "yakalayici",
-               "not_araclari", "outlook", "isler", "gorunum", "tarih", "metin", "uzun", "ses_izi", "cihaz"):
+               "not_araclari", "outlook", "isler", "gorunum", "tarih", "metin", "uzun", "ses_izi", "cihaz", "kesim"):
         try:
             importlib.import_module(ad)
             kontrol(f"modül {ad}", True)

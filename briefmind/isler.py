@@ -33,6 +33,16 @@ def hata_logla(tb):
     ayar_mod.hata_yaz(f"\n===== {dt.datetime.now():%Y-%m-%d %H:%M:%S} =====\n{tb}")
 
 
+
+def _ses_esikleri(esikler):
+    """SesServisi esikleri: ses_defteri / kurtarma / mutabakat config'te yoksa konusmaci.VARSAYILAN_ESIKLER'den
+    (ses.py anahtar yoksa 0 sayar; eski config.json'da ses ile konusmaci ayni bayragi gormeli)."""
+    import konusmaci
+    e = dict(esikler or {})
+    for a in ("ses_defteri", "kurtarma", "mutabakat"):
+        e.setdefault(a, konusmaci.VARSAYILAN_ESIKLER[a])
+    return e
+
 class _UIAIsi:
     """Okuma dongusunu bloke etmeden TEK bir UIA isini ayri thread'de calistirir (thread'in kendi UIA/COM baslatmasi).
     Dongu yalniz calisiyor / sonuc_al() ile bakar. Ayni anda en fazla bir is."""
@@ -107,6 +117,39 @@ class _PencereIzleyici:
         return False
 
 
+class ToplantiOnerici:
+    """F8 (yalniz oneri): bostayken Teams toplanti penceresi gorulunce toplanti basina BIR KEZ True. Pencere kapa_sn boyunca
+    yokken yeniden kurulur (kisa kaybolup gelmek yeni toplanti sayilmaz). Qt'siz; adim(pencere_var, simdi) -> bool."""
+
+    def __init__(self, kapa_sn=30.0):
+        self.kapa_sn = kapa_sn
+        self._onerildi = False
+        self._yok_bas = None
+
+    def sifirla(self):
+        """Kayit baslarken: durum temiz (sonraki bostaki pencere yeni toplanti sayilir)."""
+        self._onerildi = False
+        self._yok_bas = None
+
+    def bitti(self, simdi):
+        """Kayit bitince: pencere goruldu ve onerildi sayilir; yalniz kapa_sn yok olduktan sonra yeniden kurulur."""
+        self._onerildi = True
+        self._yok_bas = simdi
+
+    def adim(self, pencere_var, simdi):
+        if pencere_var:
+            self._yok_bas = None
+            if not self._onerildi:
+                self._onerildi = True
+                return True
+            return False
+        if self._yok_bas is None:
+            self._yok_bas = simdi
+        elif simdi - self._yok_bas >= self.kapa_sn:
+            self._onerildi = False
+        return False
+
+
 class _YavasDongu:
     """Okuma dongusunun gercek periyodu esigi sure_sn boyunca asarsa BIR KEZ log (toparlanip yine yavaslarsa yeniden)."""
 
@@ -148,6 +191,7 @@ class YakalamaIsi(QtCore.QThread):
     olay = QtCore.pyqtSignal(str, object)
     durum = QtCore.pyqtSignal(str)
     toplanti_bitti = QtCore.pyqtSignal(list)
+    toplanti_kapandi = QtCore.pyqtSignal()      # F8: pencere-yok donemi basina bir kez (otomatik bitirmeden once)
     hata = QtCore.pyqtSignal(str)
     KAPANIS_SN = 30                         # hizli kapanista ses servisi + acik parcanin diske yazilmasi icin toplam sure
     PENCERE_HIZLI_SN = 5.0                  # toplanti penceresi denetimi: panel okunamiyorken (ayri thread)
@@ -227,6 +271,12 @@ class YakalamaIsi(QtCore.QThread):
         if self.motor is None or self._bitirildi:
             return []
         self._bitirildi = True
+        try:
+            self.motor.defter_bosalt()                # ses durdu: kalan metinsiz olaylar bir kez cekilir
+        except Exception as e:
+            hata_logla(f"defter bosaltilamadi: {type(e).__name__}: {e}")
+        self.motor.ses_defteri_fn = None
+        self.motor.kurtar_fn = None
         self.motor.yeniden_kes_fn = None              # ses durdu: bitiste devir bolunmez ('A → B')
         self.motor.yeniden_bul_fn = None              # yakalayici durdu: panel yeniden aranamaz
         self.durum.emit("Parçalar tamamlanıyor…")
@@ -298,7 +348,7 @@ class YakalamaIsi(QtCore.QThread):
                 model=self.ayar.get("stt_model", "whisper"), api_key=self.ayar.get("stt_key", ""),
                 proxy=self.ayar.get("stt_proxy", True),   # false: Windows proxy'sini atla (kopmalar icin)
                 verify=ayar_mod.tls_dogrulama(self.ayar),
-                esikler=self.ayar.get("esikler"),               # hal_* (halusinasyon puani), ipucu_rms
+                esikler=_ses_esikleri(self.ayar.get("esikler")),   # hal_*, ipucu_rms; Asama 1 bayraklari konusmaci ile ayni
                 stt_ipucu=bool(self.ayar.get("stt_ipucu", True)),
                 stt_repetition_penalty=self.ayar.get("stt_repetition_penalty"))
             # cizelge_fn verilmez: STT aninda altyazi henuz gelmemistir (gecikme L); cizelge kurali konusmaci karari
@@ -308,6 +358,10 @@ class YakalamaIsi(QtCore.QThread):
             elif self.ayar.get("kesinti_kaydi", False):
                 self.ses_servisi.kesinti_kaydi_ac(klasor)     # STT yokken klipler diske, donunce cozulur
             self.motor.yeniden_kes_fn = self.ses_servisi.yeniden_kes
+            # K1: ses_dusen olaylari motor uzerinden konusmaciya; sayaclar meta 'ses' (yalniz ses_defteri bayragi 1)
+            self.motor.ses_defteri_fn = getattr(self.ses_servisi, "etkinlik_al", None)
+            self.motor.kurtar_fn = getattr(self.ses_servisi, "kurtar", None)       # K3: kacan soz kurtarma
+            self.motor.ses_sayac_fn = getattr(self.ses_servisi, "sayaclar", None)
             if self.ayar.get("ses_izi", False):               # Faz 6: altyazisiz '?' satirlara ses izi yardimi
                 self.motor.ses_izi_kur(self.ayar, self.ses_servisi.ses_al)
             if not self.ses_servisi.baslat():                 # STT yokken de True (kesinti durumu); False: yakalama yok
@@ -316,6 +370,9 @@ class YakalamaIsi(QtCore.QThread):
         except Exception as e:
             self.ses_servisi = None
             self.motor.yeniden_kes_fn = None
+            self.motor.ses_defteri_fn = None
+            self.motor.kurtar_fn = None
+            self.motor.ses_sayac_fn = None
             self._stt_yok(repr(e))
         # motor kancalari (K1): son loopback konusma bitisi (panel canliligi), olay gunlugu; yoksa (sahte motor) yedek
         y = Yakalayici(katilimcilar=katilimcilar, okuma_fn=self.motor.okuma_ekle,
@@ -342,6 +399,7 @@ class YakalamaIsi(QtCore.QThread):
                 ac_isi, dil_isi = _UIAIsi("altyazi-ac"), _UIAIsi("altyazi-dil")
                 yavas = _YavasDongu(2 * yakalayici_mod.OKUMA_ARALIK, self.DONGU_YAVAS_SN, self._olay_log)
                 onceki_bas, uyku_sn = None, 0.0
+                kapandi_bildirildi = False
                 while not self._dur:
                     dongu_bas = time.monotonic()
                     periyot = None if onceki_bas is None else dongu_bas - onceki_bas
@@ -368,7 +426,14 @@ class YakalamaIsi(QtCore.QThread):
                         self.olay.emit("log", "altyazı görünmüyor. Konuşmacı adları için Teams'te bir kez: "
                                               "… → Ayarlar → Erişilebilirlik → 'Toplantılarımda her zaman alt yazıları göster'")
                     # --- toplanti penceresi kapandi mi? (altyazi olmadan bitisi anlamak icin): ayri thread, onbellekli sonuc
-                    if basladi and self.ses_servisi and pencere.adim(y.hazir):
+                    pencere_bitti = bool(basladi and self.ses_servisi and pencere.adim(y.hazir))
+                    if basladi and self.ses_servisi and not pencere_bitti:
+                        if pencere.deger is False and not kapandi_bildirildi:
+                            kapandi_bildirildi = True
+                            self.toplanti_kapandi.emit()
+                        elif pencere.deger:
+                            kapandi_bildirildi = False
+                    if pencere_bitti:
                         self.olay.emit("log", "Teams toplantı penceresi kapandı, toplantı bitti kabul edildi.")
                         self.olay.emit("sure_dondur", None)
                         break

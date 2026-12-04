@@ -93,6 +93,7 @@ ISCI_SAYISI = 2
 HALKA_SN = 600               # halka tampon: akis basina son 10 dk (float16 ~ 19 MB)
 KES_ARALIK_SN = 1.0          # yeniden_kes: an +- bu kadar icinde en sessiz 100 ms blok
 KES_MIN_PARCA_SN = 1.0       # bolunen parcalardan biri bundan kisaysa bolunmez ("A -> B" kalir)
+KES_MIN_PARCA_COK_SN = 0.4   # kes_cok (konusmaci sinirinda coklu kesim): her parca en az bu kadar (Konusmaci 0.6 planlar)
 KES_KONTRAST = 0.4           # kesim blogu RMS'i klibin medyan blok RMS'inin bu katindan buyukse sessiz blok yok:
                              # sinir ust uste binen konusmanin icinde, kesilmez ("A -> B" kalir)
 CAPA_ARALIK_SN = 60          # saat capasi bu sure aralikla (akis zamani) denetlenir
@@ -104,6 +105,108 @@ IPUCU_RMS = 0.015            # Whisper prompt'u yalniz sesli aralik RMS'i bundan
 TEKRAR_YAKIN_SN = 30         # ayni akista ayni cumle (>= 3 kelime) bu sure icinde ikinci kez gelirse tekrar sayilir
 TEKRAR_PENCERE_SN = 3600     # ... ve bu pencerede (1 saat) ucuncu kez gelirse; eskiden toplanti boyunca sayilirdi
 KISA_CUMLE_KELIME = 2        # bu kadar ya da daha kisa cumle ('Tamam, anladim.') tekrar suzgecine girmez: gercek kisa cevap
+ELENEN_KAYIT_TAVAN = 500     # suzgecte dusen cumlesi saklanan en fazla klip (yeniden kesme parcalari icin)
+ELENEN_BENZER = 0.6          # parca cumlesi, ust klipte dusen cumleyle belirtec ortusmesi bu oranda ise o cumledir
+_CUMLE = re.compile(r"(?<=[.?!])\s+")
+
+
+def _belirtecler(cumle):
+    return [t[:5] for t in re.findall(r"[^\W\d_]+|\d+", (cumle or "").lower())]
+
+
+def _norm_cumle(c):
+    return " ".join(re.findall(r"[^\W_]+", (c or "").lower()))
+
+
+def _dusen_kaydi(dusen, kalan=()):
+    """Ust klibin suzgec kaydi: dusen cumleler, 'gecis' (ayni cumlenin ust klipte KALAN kopya sayisi; parcalarda bu
+    kadar kopya dusmez, sonrakiler duser), 'tutan' (kalan kopyayi tasiyan parcanin plan sahibi; None: bilinmiyor) ve
+    'geri' (cumleyi geri almis sahipler). Kayit parcalar arasinda ORTAKTIR ve tuketilir."""
+    dn = {_norm_cumle(d) for d in dusen}
+    return {"dusen": list(dusen),
+            "gecis": collections.Counter(n for n in map(_norm_cumle, kalan) if n in dn), "tutan": {}, "geri": {}}
+
+
+def _dusen_ayikla(metin, kayit, sahip=None):
+    """Parca metninden kayittaki dusen cumleleri cikarir; kaydi TUKETIR (her dusen cumle tum parcalarda en cok bir kez
+    duser). Ayni ses yeniden cozulunce yazim oynar: once normalize birebir esleme, sonra en yuksek belirtec (kelimenin
+    ilk 5 harfi) ortusmeli cumle (>= ELENEN_BENZER x uzun olanin belirtec sayisi). Dusen cumleden 1 belirtecten fazla uzun
+    cumle dusmez (virgulle birlesen gercek soz kaybolmasin).
+    sahip: parcanin altyazi planindaki sahibi (opak sira no; None: plan yok / sahipsiz parca, ornegin sessizlik kuyrugu).
+    Sahip biliniyorsa GERCEK TEKRAR geri alinir: (a) ust klipte kalan kopyayi tutan parcanin sahibi biliniyor ve bu
+    parcanin sahibinden FARKLI; (b) parcanin tum cumleleri dusen cumle ve kalan kopyayi tutan parca yok (onceki kopya
+    baska klipte) ya da tutanin sahibi biliniyor ve farkli. Her cumle sahip basina (tum parcalarda) en cok BIR kez geri
+    alinir; ayni normalize cumle bir kesimde TOPLAM en cok bir kez geri alinir (Whisper dongusu farkli sahipli
+    parcalara yayilip cogalmaz); ayni kisinin kopyasi (A-B-A) ve sahipsiz parcanin kopyasi duser.
+    -> (kalan metin, bu parcada dusen cumleler, geri alinan cumlelerin UST KLIPTEKI yazimi)"""
+    cumleler = [c.strip() for c in _CUMLE.split(metin or "") if c.strip()]
+    dusen, gecis, tutan = kayit["dusen"], kayit["gecis"], kayit.setdefault("tutan", {})
+    geri_sahip = kayit.setdefault("geri", {})         # cumle -> geri almis sahipler (parcalar arasinda ortak)
+    at, geri, es, koru = set(), {}, {}, set()
+
+    def farkli(n, tutan_yoksa):
+        if sahip is None or geri_sahip.get(n):        # bu kesimde zaten geri alindi: dongu yayilmasin
+            return False
+        if n not in tutan:
+            return tutan_yoksa
+        return tutan[n] is not None and tutan[n] != sahip
+
+    def sec(i, j):
+        n = _norm_cumle(dusen[j])
+        if gecis.get(n, 0) > 0:                       # ust klipte kalan kopya: bu parcada kalir
+            gecis[n] -= 1
+            koru.add(i)
+            tutan.setdefault(n, sahip)
+            return
+        es[j] = i
+        if farkli(n, False):                          # (a) kalan kopya baska kisinin parcasinda: baskasinin sozu
+            geri[i] = j
+            geri_sahip.setdefault(n, set()).add(sahip)
+        else:
+            at.add(i)
+
+    for i, c in enumerate(cumleler):                  # 1) birebir
+        n = _norm_cumle(c)
+        for j, d in enumerate(dusen):
+            if j not in es and _norm_cumle(d) == n:
+                sec(i, j)
+                break
+    aday = []
+    for i, c in enumerate(cumleler):                  # 2) en iyi ortusme
+        if i in at or i in geri or i in koru:
+            continue
+        b = collections.Counter(_belirtecler(c))
+        n = sum(b.values())
+        for j, d in enumerate(dusen):
+            dc = collections.Counter(_belirtecler(d))
+            m = sum(dc.values())
+            if j in es or not n or not m or n > m + 1:
+                continue
+            o = sum((b & dc).values())
+            if o >= ELENEN_BENZER * max(n, m):
+                aday.append((o / max(n, m), -i, i, j))
+    for _, _, i, j in sorted(aday, reverse=True):
+        if i not in at and i not in geri and i not in koru and j not in es:
+            sec(i, j)
+    if at and len(at) + len(geri) == len(cumleler):  # (b) parca yalniz dusen cumlelerden: kendi basina tur
+        ij = {i: j for j, i in es.items()}
+        for i in sorted(at):
+            n = _norm_cumle(dusen[ij[i]])
+            if farkli(n, True):
+                at.discard(i)
+                geri[i] = ij[i]
+                geri_sahip.setdefault(n, set()).add(sahip)
+    dusen_burada = [dusen[j] for j, i in es.items() if i in at]
+    geri_yazim = [dusen[geri[i]] for i in sorted(geri)]
+    for j in sorted(es, reverse=True):
+        dusen.pop(j)
+    return " ".join(c for i, c in enumerate(cumleler) if i not in at), dusen_burada, geri_yazim
+
+
+def dusenleri_cikar(metin, dusen):
+    """Yeniden kesme parcasinin metninden, ust klipte tekrar suzgecinin dusurdugu cumleleri cikarir (tek parca icin;
+    bkz. _dusen_ayikla). Her dusen cumle en cok bir kez eslesir."""
+    return _dusen_ayikla(metin, _dusen_kaydi(dusen))[0]
 KESINTI_YOKLAMA = 5.0        # STT kesintisinde saglik yoklamasi araligi (sn)
 KESINTI_BITIS_SN = 120       # durdurulurken kesinti kuyrugunun bosalmasi icin en fazla bekleme
 KUYRUK_KLIP_DENEME = 3       # kesinti kuyrugunun basindaki klip saglik yoklamasi gecerken bu kadar kez ust uste
@@ -467,6 +570,16 @@ class KulaklikTespit:
 
 # ---------------------------------------------------------------- yakalama
 
+def _sesli_aralik(tampon, ornek_bas, bayrak):
+    """Klibin sesli araligi: (j0, j1, v_bas, v_bit) = ilk sesli blok, son sesli blok, aralik orneklerinin akis indeksleri."""
+    j0, j1 = 0, len(tampon) - 1
+    if bayrak is not None and any(bayrak):
+        j0 = bayrak.index(True)
+        j1 = len(bayrak) - 1 - bayrak[::-1].index(True)
+    uz = [len(b) for b in tampon]
+    return j0, j1, ornek_bas + sum(uz[:j0]), ornek_bas + sum(uz[:j1 + 1])
+
+
 class AkisYakalayici(threading.Thread):
     """Tek bir ses akisini (loopback ya da mikrofon) klip klip boler, kuyruga koyar.
 
@@ -478,8 +591,9 @@ class AkisYakalayici(threading.Thread):
     kesintisiz surer. Secici calismazsa (cihaz.ArkaYok) eski yola (sounddevice / varsayilan hoparlor) dusulur."""
 
     def __init__(self, kaynak, kuyruk, loopback=False, cihaz=None, olay=None, sayac=None, blok_fn=None, tasma_fn=None,
-                 saat=None, halka_sn=HALKA_SN, klip_fn=None, secici=None, gecis_fn=None):
+                 saat=None, halka_sn=HALKA_SN, klip_fn=None, secici=None, gecis_fn=None, etkinlik_fn=None):
         super().__init__(daemon=True)
+        self._etkinlik_fn = etkinlik_fn         # (olay sozlugu): dusen klip bildirimi (ses_defteri); None: hicbir sey yapilmaz
         self.secici = secici                    # cihaz.MikrofonSecici / LoopbackSecici | None (eski yol)
         self._gecis_fn = gecis_fn               # (akis, cihaz.Gecis): cihaz degisti (kulaklik tespiti sifirlanir)
         self._capa_bekle = None                 # Gecis sonrasi ilk blokta capa denetimi: (an | None,)
@@ -725,14 +839,18 @@ class AkisYakalayici(threading.Thread):
         sesli bayraklari — bas/bit ilk/son SESLI bloktan, zarf bloklarin RMS'inden turetilir."""
         ham = np.concatenate(tampon)
         if len(ham) / ORNEK < MIN_SN:                           # cok kisa parcayi atla
+            self._dusen("kisa", tampon, ham, ornek_bas, konusma_orani, bayrak)
             return
         if konusma_orani < KONUSMA_ORANI:                        # cogu sessizlik/gurultu: Whisper uydurur
+            self._dusen("oran", tampon, ham, ornek_bas, konusma_orani, bayrak)
             return
         if float(np.sqrt(np.mean(np.square(ham)))) < SESSIZ_ESIK:
+            self._dusen("sessiz", tampon, ham, ornek_bas, konusma_orani, bayrak)
             return
         birikmis = self.kuyruk.qsize()
         if birikmis >= KUYRUK_TAVAN and self._tasma_fn is None:
             self._olay("stt_gecikme", {"kuyruk": birikmis, "atlandi": True})
+            self._dusen("tasma", tampon, ham, ornek_bas, konusma_orani, bayrak)
             return                                              # STT fiilen yok: parcayi dusur
         if birikmis and birikmis % KUYRUK_UYARI == 0 and birikmis < KUYRUK_TAVAN:
             # Eskiden 12'de parca atiliyordu: STT kisa bir sure yavasladiginda konusma kayboluyordu.
@@ -741,8 +859,30 @@ class AkisYakalayici(threading.Thread):
         if birikmis >= KUYRUK_TAVAN:
             kaydedildi = bool(self._tasma_fn(p))
             self._olay("stt_gecikme", {"kuyruk": birikmis, "atlandi": not kaydedildi})
+            if not kaydedildi:
+                self._dusen("tasma", tampon, ham, ornek_bas, konusma_orani, bayrak)
             return
         self.kuyruk.put(p)
+
+    def _dusen(self, neden, tampon, ham, ornek_bas, konusma_orani, bayrak):
+        """Sessizce dusen klibi ses_dusen olayi olarak bildirir (etkinlik_fn yoksa hicbir sey yapmaz). Yakalama ipligindedir:
+        kilit, log, IO yok."""
+        fn = self._etkinlik_fn
+        if fn is None:
+            return
+        try:
+            n = len(ham)
+            if ornek_bas is None:
+                ornek_bas = max(0, self.toplam_ornek - n)
+            _, _, v_bas, v_bit = _sesli_aralik(tampon, ornek_bas, bayrak)
+            ses_ = ham[v_bas - ornek_bas:v_bit - ornek_bas]
+            rms = float(np.sqrt(np.mean(np.square(ses_)))) if len(ses_) else 0.0
+            bas, bit = self.ornek_epoch(v_bas), self.ornek_epoch(v_bit)
+            fn({"tur": "ses_dusen", "akis": self.kaynak, "klip_no": None, "ornek_bas": int(v_bas), "ornek_bit": int(v_bit),
+                "bas": bas, "bit": bit, "sure": round(bit - bas, 3), "konusma_orani": float(konusma_orani),
+                "rms": rms, "neden": neden})
+        except Exception:
+            pass
 
     def _klip_olustur(self, tampon, ham, ornek_bas, enerji, bayrak):
         """Klip sozlugu: zaman damgalari ornek sayacindan, halka tamponda kayit."""
@@ -754,13 +894,7 @@ class AkisYakalayici(threading.Thread):
             self.epoch_capa = self._capalar[0][1] - n / ORNEK
             self._capalar = [(0, self.epoch_capa)]
         # sesli aralik: ilk sesli blogun basi .. son sesli blogun sonu (on-yuk ve sondaki sessizlik disarida)
-        j0, j1 = 0, len(tampon) - 1
-        if bayrak is not None and any(bayrak):
-            j0 = bayrak.index(True)
-            j1 = len(bayrak) - 1 - bayrak[::-1].index(True)
-        uz = [len(b) for b in tampon]
-        v_bas = ornek_bas + sum(uz[:j0])
-        v_bit = ornek_bas + sum(uz[:j1 + 1])
+        j0, j1, v_bas, v_bit = _sesli_aralik(tampon, ornek_bas, bayrak)
         ses_ = ham[v_bas - ornek_bas:v_bit - ornek_bas]
         rms = float(np.sqrt(np.mean(np.square(ses_)))) if len(ses_) else 0.0
         if enerji is not None and len(enerji) == len(tampon):
@@ -856,6 +990,82 @@ class AkisYakalayici(threading.Thread):
         for p in parcalar:
             self.kuyruk.put(p)
         return True
+
+    def kes_cok(self, klip_no, anlar, sahipler=None):
+        """Klibi artan N anda (yalniz sessiz bloklarda) N+1 parcaya boler; parcalari STT kuyruguna koyar. Donus: gerceklesen
+        kesim epoch'lari (len == len(anlar)); herhangi bir kosul tutmazsa [] ve hicbir sey kesilmez. Kesim blogu sessiz
+        degilse bitisik blok (kb-1 / kb+1) denenir; her parca >= KES_MIN_PARCA_COK_SN. sahipler: parca basina altyazi
+        plan sahibi (opak sira no | None; len N+1) -> parca 'parca_sahip' (tekrar suzgeci; yalniz bellekte)."""
+        anlar = list(anlar)
+        if not anlar:
+            return []
+        with self._klip_kilit:
+            m = self.klipler.get(klip_no)
+            if m is None or m["kesildi"]:
+                return []
+            m = dict(m)
+        if not self._capalar:
+            return []
+        v0, v1 = m["v_bas"], m["v_bit"]
+        ham = self.halka.al(v0, v1)
+        if ham is None:
+            return []
+        tum = [float(np.sqrt(np.mean(np.square(ham[k * BLOK:(k + 1) * BLOK]))))
+               for k in range(len(ham) // BLOK + 1) if len(ham[k * BLOK:(k + 1) * BLOK])]
+
+        kesimler = []
+        for an in anlar:
+            s = self.epoch_ornek(an)
+            if s <= v0 or s >= v1:
+                return []
+            kb = int((s - v0) // BLOK)
+            if kb < len(tum) and kesim_sessiz_mi(tum[kb], tum):
+                kes_ornek = int(round(s))                         # epoch<->ornek gidis-donus kayan nokta payi
+            else:
+                komsu = [k for k in (kb - 1, kb + 1) if 0 <= k < len(tum) and kesim_sessiz_mi(tum[k], tum)]
+                if not komsu:
+                    return []
+                k = min(komsu, key=lambda x: tum[x])              # ikisi de sessizse RMS'i dusuk olan
+                kes_ornek = v0 + k * BLOK + BLOK // 2
+            kesimler.append(kes_ornek)
+        sinirlar = [v0] + kesimler + [v1]
+        for a_, b_ in zip(sinirlar, sinirlar[1:]):
+            if b_ <= a_ or (b_ - a_) / ORNEK < KES_MIN_PARCA_COK_SN:
+                return []
+        # parca sesleri: ilki on-yukten, sonuncusu klibin sonuna (sondaki sessizlik dahil) kadar
+        ses_sinir = [m["ornek_bas"]] + kesimler + [m["ornek_bit"]]
+        sesler = []
+        for a_, b_ in zip(ses_sinir, ses_sinir[1:]):
+            ses_ = self.halka.al(a_, b_)
+            if ses_ is None:
+                return []
+            sesler.append(ses_)
+        with self._klip_kilit:
+            m2 = self.klipler.get(klip_no)
+            if m2 is None or m2["kesildi"]:
+                return []
+            m2["kesildi"] = True
+        parcalar = []
+        for i, ses_ in enumerate(sesler):
+            vb, ve = sinirlar[i], sinirlar[i + 1]
+            ham_v = ham[vb - v0:ve - v0]
+            bas, bit = self.ornek_epoch(vb), self.ornek_epoch(ve)
+            p = {"kaynak": self.kaynak, "basla": saat_mod.yerel(bas),
+                 "bitis": saat_mod.yerel(bit), "ses": normalize_et(ses_), "no": None, "klip_no": None,
+                 "ornek_bas": ses_sinir[i], "ornek_bit": ses_sinir[i + 1], "epoch_capa": self.epoch_capa,
+                 "bas_epoch": bas, "bit_epoch": bit, "v_ornek_bas": vb, "v_ornek_bit": ve,
+                 "zarf": zarf_hesapla(ham_v), "rms": float(np.sqrt(np.mean(np.square(ham_v)))) if len(ham_v) else 0.0,
+                 "ust_klip": klip_no, "parca_sira": i, "parca_sayisi": len(sesler)}
+            if sahipler is not None and len(sahipler) == len(sesler):
+                p["parca_sahip"] = sahipler[i]
+            parcalar.append(p)
+        for p in parcalar:                  # numara en sonda: hazirlik istisna atarsa sirada bosluk kalmaz (HOL_SN)
+            p["no"] = next(self._sayac) if self._sayac is not None else None
+            p["klip_no"] = (p["no"] if p["no"] is not None else next(self._yerel_sayac)) + 1
+            self._kaydet(p)
+        for p in parcalar:
+            self.kuyruk.put(p)
+        return [round(self.ornek_epoch(k), 3) for k in kesimler]
 
 
 def kesim_sessiz_mi(blok_rms, tum_rms, kontrast=None):
@@ -1400,6 +1610,19 @@ class SesServisi:
         self.ipucu_gonderilen = 0            # prompt ile giden klip sayisi (A/B teshisi)
         self.ipucu_yeniden = 0               # supheli prompt'lu sonucun promptsuz tekrarlandigi klip sayisi
         self.atilan_halusinasyon = 0         # puani 'at' esigini asip metni atilan klip sayisi
+        try:
+            self._ses_defteri = int(self.esikler.get("ses_defteri") or 0) == 1   # K1: metinsiz ses olaylari (varsayilan kapali)
+        except (TypeError, ValueError):
+            self._ses_defteri = False
+        try:
+            self._kurtarma = int(self.esikler.get("kurtarma") or 0) == 1      # K3: kacan soz kurtarma (ses_defteri 1 ister)
+        except (TypeError, ValueError):
+            self._kurtarma = False
+        self._say_kurtarma = {"istek": 0, "metin": 0, "bos": 0}
+        self._etkinlik = collections.deque(maxlen=1024)   # ses_dusen olaylari (yakalama ipligi ekler, etkinlik_al bosaltir)
+        self._say_dusen = {"kisa": 0, "oran": 0, "sessiz": 0, "tasma": 0}
+        self._say_bos = {"bos": 0, "suzgec": 0}
+        self._say_hal = 0
         self.mod = mod                       # otomatik | cift | tek
         self.mik_cihaz = mik_cihaz           # config 'mikrofon_cihaz': elle ayar (yoksa otomatik secim)
         self.cihaz_otomatik = cihaz_otomatik is not False
@@ -1421,6 +1644,7 @@ class SesServisi:
         self.gonderilen = 0
         self._son_satirlar = []          # (zaman, kaynak, metin) — eski yol eko tekillestirme icin
         self._cumle_gecmisi = []         # (an, kaynak, normalize cumle): tekrar suzgeci (TEKRAR_PENCERE_SN)
+        self._elenen_cumle = collections.OrderedDict()   # klip_no -> suzgecte dusen cumleler (parcalarda da duser)
         self._bicim_bildirildi = False
         self.elenen = 0
         self._kilit = threading.RLock()
@@ -1534,6 +1758,8 @@ class SesServisi:
         # loopback'te ses olmaz. Hoparlorde ayni cumle iki akistan gelir -> konusmaci.py zamana bakip eler.
         ortak = dict(olay=self._akis_olayi, sayac=self._sayac, blok_fn=self._kulaklik_tespit.blok_ekle,
                      tasma_fn=self._tasma, gecis_fn=self._gecis)
+        if self._ses_defteri:
+            ortak["etkinlik_fn"] = self._etkinlik_ekle
         if self.uzun_pencere:
             self.uzun_ac()
             ortak["klip_fn"] = self._uzun_klip
@@ -1690,16 +1916,50 @@ class SesServisi:
             self._hazir_zaman.clear()
         self._uzun_kapat()                     # kisa metinlerin hepsi geldi: kalan uzun pencereler cozulur
 
-    def yeniden_kes(self, klip_no, an):
+    def yeniden_kes(self, klip_no, an, sahipler=None):
         """Klibi an (epoch) +- 1 sn icindeki en dusuk enerjili 100 ms blokta ikiye boler (halka tampon). Bir parca 1.0 sn'den
         kisaysa, klip halkadan cikmissa ya da zaten kesilmisse False. True ise iki parca STT'ye gider ve sonra iki klip
         olayi gelir (yeni klip_no, ust_klip=klip_no)."""
+        coklu = isinstance(an, (list, tuple))                  # liste: kes_cok (kesim epoch listesi), degilse tek kesim (bool)
         for a in self.akislar:
             with a._klip_kilit:
                 var = klip_no in a.klipler
             if var:
-                return a.kes(klip_no, an)
-        return False
+                return a.kes_cok(klip_no, list(an), sahipler) if coklu else a.kes(klip_no, an)
+        return [] if coklu else False
+
+    def kurtar(self, akis, ornek_bas, ornek_bit):
+        """K3: halka tampondan [ornek_bas, ornek_bit) araligini yeni klip_no ile STT kuyruguna koyar (promptsuz cozulur, klip
+        olayinda kurtarma=True; hal_supheli'de metin atilir; kesinti kuyruguna yazilmaz). ses._kilit almaz (akisin
+        _klip_kilit'i). None: bayrak kapali, akis bilinmiyor / aralik halkada yok, sure < kurtarma_min_sn, STT kuyrugu bos
+        degil ya da STT kesintide. Klip 'klipler'e girmez (yeniden kesilemez) ve uzun pencereye kaydedilmez."""
+        if not (self._ses_defteri and self._kurtarma):
+            return None
+        v = self.esikler.get("kurtarma_min_sn")
+        min_sn = float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else 0.4
+        ornek_bas, ornek_bit = int(ornek_bas), int(ornek_bit)
+        if (ornek_bit - ornek_bas) / ORNEK < min_sn:
+            return None
+        a = next((x for x in self.akislar if x.kaynak == akis), None)
+        if a is None or not a._capalar:
+            return None
+        ham = a.halka.al(ornek_bas, ornek_bit)
+        if ham is None or not len(ham):
+            return None
+        bas, bit = a.ornek_epoch(ornek_bas), a.ornek_epoch(ornek_bit)
+        p = {"kaynak": a.kaynak, "basla": saat_mod.yerel(bas), "bitis": saat_mod.yerel(bit), "ses": normalize_et(ham),
+             "no": None, "klip_no": None, "ornek_bas": ornek_bas, "ornek_bit": ornek_bit, "epoch_capa": a.epoch_capa,
+             "bas_epoch": bas, "bit_epoch": bit, "v_ornek_bas": ornek_bas, "v_ornek_bit": ornek_bit,
+             "zarf": zarf_hesapla(ham), "rms": float(np.sqrt(np.mean(np.square(ham)))), "ust_klip": None,
+             "kurtarma": True}
+        with a._klip_kilit:
+            if self._kesinti_bas is not None or self._dur.is_set() or not self.kuyruk.empty():
+                return None                                     # yuk varken / STT kesikken kurtarma yok
+            p["no"] = next(a._sayac) if a._sayac is not None else None
+            p["klip_no"] = (p["no"] if p["no"] is not None else next(a._yerel_sayac)) + 1
+            self._say_kurtarma["istek"] += 1
+            self.kuyruk.put(p)
+        return p["klip_no"]
 
     # --- STT isleme ---
     def _calis(self):
@@ -1851,7 +2111,7 @@ class SesServisi:
 
     def _ipucu_hazirla(self, p):
         """Bu klip icin Whisper prompt'u ('' = gonderme). Dusuk RMS (ya da bilinmeyen) klibe prompt yok."""
-        if not self.stt_ipucu or self._ipucu_fn is None:
+        if not self.stt_ipucu or self._ipucu_fn is None or p.get("kurtarma"):
             return ""
         rms = p.get("rms")
         if not isinstance(rms, (int, float)) or rms < self._esik("ipucu_rms"):
@@ -1867,12 +2127,35 @@ class SesServisi:
             return ""
         return re.sub(r"\s+", " ", m or "").strip()[:IPUCU_KR_TAVAN]
 
+    def _etkinlik_ekle(self, olay):
+        """Yakalama ipligi: kilitsiz (deque.append + int sayac)."""
+        self._etkinlik.append(olay)
+        neden = olay.get("neden")
+        if neden in self._say_dusen:
+            self._say_dusen[neden] += 1
+
+    def etkinlik_al(self):
+        """Biriken ses_dusen olaylarini boşaltir (kilitsiz; ses._kilit tutulurken de cagrilabilir)."""
+        cikan = []
+        while True:
+            try:
+                cikan.append(self._etkinlik.popleft())
+            except IndexError:
+                return cikan
+
+    def sayaclar(self):
+        """K1 sayaclari (kilitsiz; bayrak kapaliyken sifirlar)."""
+        return {"dusen": dict(self._say_dusen), "bos": dict(self._say_bos), "halusinasyon": self._say_hal,
+                "kurtarma": dict(self._say_kurtarma)}
+
     def _coz(self, p):
         """Klibi STT'ye gonderir (korumali prompt ile). Prompt'lu sonuc supheliyse promptsuz bir kez daha cozer ve puani
         dusuk olani tutar (esitlikte promptsuz). Istisna yalniz ilk istekten gelir (ikinci istek hatasi birinciyi bozmaz)."""
         ses_ = p["ses"]
         p.pop("ipucu_kullanilan", None)          # klip olayi puani tutulan sonucun prompt'uyla hesaplanir
         ipucu = self._ipucu_hazirla(p)
+        if self._ses_defteri:
+            p["ipucu_gitti"] = bool(ipucu)
         if not ipucu:
             return self.stt.coz(ses_)
         self.ipucu_gonderilen += 1
@@ -1914,10 +2197,17 @@ class SesServisi:
               "rms": float(p.get("rms") or 0.0), "zarf": list(p.get("zarf") or []),
               "ust_klip": p.get("ust_klip"), "supheli": puan >= self._esik("hal_supheli"),
               "hal_puani": round(puan, 3)}
-        if puan >= self._esik("hal_at"):
+        if p.get("kurtarma"):
+            ev["kurtarma"], ev["ornek_bas"] = True, int(p["ornek_bas"])
+        if puan >= self._esik("hal_supheli" if p.get("kurtarma") else "hal_at"):    # kurtarma klibi: siki esik
             ev.update(text="", atildi="halusinasyon")
             self.elenen += 1
             self.atilan_halusinasyon += 1
+            self._say_hal += 1
+        if "parca_sira" in p:
+            ev["parca_sira"], ev["parca_sayisi"] = p["parca_sira"], p.get("parca_sayisi")
+        if "parca_sahip" in p:                    # tekrar suzgeci icin (SesServisi._olay_yay alir, motora gitmez)
+            ev["parca_sahip"] = p["parca_sahip"]
         return ev
 
     def _olaylar_uret(self, p, segmentler):
@@ -1925,10 +2215,29 @@ class SesServisi:
         if self._olay_fn is None:
             return self.adaylar_uret(segmentler, len(p["ses"]) / ORNEK, p["basla"], p["kaynak"])
         ev = self.klip_olayi_uret(p, segmentler)
-        return [ev] if ev else []
+        if p.get("kurtarma"):                     # K3: metinli klip ya da ses_bos (atilmis/bos); metinsiz klip olayi yok
+            if ev and ev["text"]:
+                self._say_kurtarma["metin"] += 1
+                return [ev]
+            self._say_kurtarma["bos"] += 1
+            return [self._bos_olayi(p, segmentler)]
+        if ev:
+            return [ev]
+        if self._ses_defteri and p.get("ust_klip") is None:
+            return [self._bos_olayi(p, segmentler)]
+        return []
+
+    def _bos_olayi(self, p, segmentler):
+        """K1: metni bos kalan klip icin ses_bos. 'suzgec': ham STT metni vardi, segment suzgeci eledi; 'bos': ham metin bos."""
+        neden = "suzgec" if any((s.get("text") or "").strip() for s in segmentler) else "bos"
+        self._say_bos[neden] += 1
+        bas, bit = self._aralik(p)
+        return {"tur": "ses_bos", "klip_no": p.get("klip_no"), "akis": p["kaynak"], "bas": bas, "bit": bit,
+                "sure": round(bit - bas, 3), "ornek_bas": p.get("v_ornek_bas"), "ornek_bit": p.get("v_ornek_bit"),
+                "neden": neden, "ipucu": bool(p.get("ipucu_gitti")), "kurtarma": bool(p.get("kurtarma"))}
 
     def _bosluk_olaylari(self, p, neden):
-        if self._olay_fn is None:
+        if self._olay_fn is None or p.get("kurtarma"):     # kurtarma klibi cozulemezse sessizce duser
             return []
         bas, bit = self._aralik(p)
         return [{"tur": "bosluk", "akis": p["kaynak"], "bas": bas, "bit": bit, "neden": neden}]
@@ -1994,27 +2303,49 @@ class SesServisi:
     def _olay_yay(self, ev):
         """Klip olayi tekrar suzgecinden gecer. Yeniden kesme parcalari (ust_klip) muaf: cumleleri ust klibin zaten
         kaydedilmis cumleleridir, suzgec ikisini de dusururdu. Tum cumleleri suzgecte dusen loopback klibi metinsiz
-        (text "") yine yayilir: o anda loopback'te ses vardi (konusmaci yanki tespiti ve L capasi icin); satir olusmaz."""
+        (text "") yine yayilir: o anda loopback'te ses vardi (konusmaci yanki tespiti ve L capasi icin); satir olusmaz.
+        Ust klipte suzgecte dusen cumle parcada da duser (parca ozgun satirin yerine gecer: suzgecin dusurdugu cumle
+        geri gelmez; yoksa parca metni ozgunu 'tasimaz' ve kesim reddedilir). Istisna: altyazi plan sahibi (parca_sahip)
+        farkli kisinin gercek tekrari geri alinir (bkz. _dusen_ayikla)."""
         if ev.get("tur") == "klip" and ev.get("ust_klip") is None:
             an = dt.datetime.fromtimestamp(ev["bas"])
-            kalan = []
-            for c in re.split(r"(?<=[.?!])\s+", ev["text"]):
+            kalan, dusen = [], []
+            for c in _CUMLE.split(ev["text"]):
                 c = c.strip()
                 if not c:
                     continue
                 if self._tekrar_mi(an, ev["akis"], c):
                     self.elenen += 1
+                    dusen.append(c)
                     continue
                 self._son_kaydet(an, ev["akis"], c)
                 kalan.append(c)
+            self._elenen_kaydet(ev.get("klip_no"), dusen, kalan)
             if self.uzun is not None:
                 self._uzun_metin(ev.get("klip_no"), " ".join(kalan))    # satirin tasiyacagi (suzgecten gecmis) metin
             if not kalan and ev.get("akis") != "loopback":
                 return
             ev = dict(ev, text=" ".join(kalan))
-        elif ev.get("tur") == "klip" and self.uzun is not None:
-            self._uzun_metin(ev.get("klip_no"), ev.get("text") or "")
+        elif ev.get("tur") == "klip":
+            sahip = ev.get("parca_sahip")             # plan sahibi (opak; yalniz bellekte): motora tasinmaz
+            ev = {x: v for x, v in ev.items() if x != "parca_sahip"}
+            kayit = self._elenen_cumle.get(ev["ust_klip"])
+            if kayit and kayit["dusen"]:                                # kayit parcalar arasinda ortak, tuketilir
+                metin, dusen, geri = _dusen_ayikla(ev.get("text") or "", kayit, sahip)
+                self._elenen_kaydet(ev.get("klip_no"), dusen, _CUMLE.split(metin))   # parcanin parcalari
+                ev = dict(ev, text=metin)
+                if geri:                              # motor: ozgun satirda olmayan bu cumleler uydurma sayilmaz
+                    ev["geri_alinan"] = geri
+            if self.uzun is not None:
+                self._uzun_metin(ev.get("klip_no"), ev.get("text") or "")
         self._olay_ver(ev)
+
+    def _elenen_kaydet(self, klip_no, dusen, kalan=()):
+        if klip_no is None or not dusen:
+            return
+        self._elenen_cumle[klip_no] = _dusen_kaydi(dusen, kalan)
+        while len(self._elenen_cumle) > ELENEN_KAYIT_TAVAN:
+            self._elenen_cumle.popitem(last=False)
 
     def _son_kaydet(self, an, kaynak, metin):
         self._son_satirlar = [(t, k, m) for t, k, m in self._son_satirlar if (an - t).total_seconds() < 90]
@@ -2110,6 +2441,8 @@ class SesServisi:
         """Cozulemeyen klip: izin varsa diske yazar (STT donunce cozulur), bosluk olayi uretir.
         -> (diske yazildi mi, olaylar)."""
         olaylar = self._bosluk_olaylari(p, neden)
+        if p.get("kurtarma"):                     # K3: diske yazilmaz, eksik sayilmaz
+            return False, olaylar
         bas, bit = self._aralik(p)
         kaydedildi = False
         with self._durum_kilit:

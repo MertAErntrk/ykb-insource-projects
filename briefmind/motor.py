@@ -39,7 +39,7 @@ import re
 import shutil
 import threading
 import time  # noqa: F401  (zaman: saat.simdi(); motor.time modulunu testler/replay sorgular)
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 
 import duzelt as duzelt_mod
 import llm
@@ -65,6 +65,9 @@ DUZELT_MIN_TOKEN = 800          # bundan kucuk (genelde son) parcada duzeltme ge
 PARALEL = 0                     # 0: llm.butce("paralel") (varsayilan 2; config.json 'paralel' ile artirilabilir)
 KAPANIS_BEKLE_SN = 20           # parca kapanisi satirlarinin konusmaci kararini en fazla bu kadar bekler
 KESIM_BEKLE_SN = 20             # yeniden kesilen klibin iki parcasi en fazla bu kadar beklenir
+KESIM_PARCA_EK_SN = 5           # ikiden sonraki her yeniden kesme parcasi icin ek bekleme
+KESIM_METIN_ORAN = 0.7          # N parcali kesim: parcalarin kelime sayisi ozgun metnin en az bu orani olmali (kayip)
+KESIM_METIN_ORTAK = 0.4         # ... ve ozgun kelimelerin en az bu orani parcalarda aynen gecmeli (baska metin)
 UZUN_BEKLE_SN = 20              # Faz 3: parca kapanisi kapsadigi araligin uzun pencere sonucunu en fazla bu kadar bekler
 GEC_KESIM_TAVAN = 500           # suresi dolmus (parcasi eksik) kesimlerde gec parca icin tutulan en fazla kayit
 OZET_YENI_SN = 10               # kapanmis parcaya gec satir girdiyse yeniden ozet bu kadar sessizlikten sonra
@@ -134,6 +137,34 @@ _AY_GUN = ("ocak", "subat", "mart", "nisan", "mayis", "haziran", "temmuz", "agus
 
 
 _BIRIM = {"tl", "usd", "eur", "try", "kdv", "ok"}            # para birimi / kisa yazim: 'lira' diye de soylenir, zorunlu degil
+
+
+def _metin_tutarli(ozgun, parcalar, geri=()):
+    """N parcali yeniden kesme: parca metinleri ozgun metni tasiyor mu? Belirtec = kucuk harf kelimenin ilk 5 harfi.
+    Ayni ses yeniden cozulunce yazim oynar (kelimelerin bir kismi farkli yazilir); bu yuzden KAYIP belirtec SAYISIYLA,
+    BASKA METIN ortak belirtecle olculur:
+    (i) parcalarin belirtec sayisi >= KESIM_METIN_ORAN x ozgun (kayip), (ii) <= 1.5 x ozgun + 2 (sisme),
+    (iii) ozgun belirteclerin en az KESIM_METIN_ORTAK'i parcalarda aynen var (baska metin),
+    (iv) 3+ belirtecli her parcanin belirteclerinin en az ceyregi ozgun metinde (uydurma parca; 1-2 belirtecli parca
+    muaf: yeni duyulan 'Evet.' kazanimdir).
+    geri: ses.py'nin parcalarda geri aldigi gercek tekrar cumleleri (ust klipteki yazim). Yalniz (ii) ve (iv)'de olcuye
+    eklenir; (i) ve (iii) yalniz OZGUN satirla, parcalardan geri alinan belirtecler cikarilarak olculur (geri alinan
+    metin olcuyu seyreltip ozgun satirin gercek sozunun kaybini gizlemesin)."""
+    def belirtec(m):
+        return [t[:5] for t in re.findall(r"\w+", tr_kucuk(m or ""))]
+    o = belirtec(ozgun)
+    if not o:
+        return True
+    g = [t for c in geri for t in belirtec(c)]
+    pl = [belirtec(p) for p in parcalar]
+    tum = [t for p in pl for t in p]
+    kendi = Counter(tum) - Counter(g)                 # parcalarin geri alinan tekrar disindaki belirtecleri
+    if sum(kendi.values()) < KESIM_METIN_ORAN * len(o) or len(tum) > 1.5 * (len(o) + len(g)) + 2:
+        return False
+    if sum((Counter(o) & kendi).values()) < KESIM_METIN_ORTAK * len(o):
+        return False
+    oset = set(o) | set(g)
+    return all(sum(1 for t in p if t in oset) * 4 >= len(p) for p in pl if len(p) >= 3)
 
 
 def _sade_kelimeler(metin):
@@ -954,12 +985,19 @@ class Motor:
         self.konusmaci = Konusmaci(ben=ben, katilimcilar=self.katilimcilar, esikler=esikler,
                                    olay_fn=self._konusmaci_olayi)
         self.yeniden_kes_fn = None           # isler: SesServisi.yeniden_kes(klip_no, an) -> bool
+        self.ses_defteri_fn = None           # isler: SesServisi.etkinlik_al (ses_dusen olaylari, kilitsiz)
+        self.ses_sayac_fn = None             # isler: SesServisi.sayaclar (meta 'ses', bayrak 1)
+        self.kurtar_fn = None                # isler: SesServisi.kurtar(akis, ornek_bas, ornek_bit) -> klip_no | None
+        self._kurtarma_say = {"istek": 0, "iptal": 0}   # K3: kaçan söz kurtarma istekleri (yalniz sayi)
+        self._kesim_say = {"istek": 0, "tamam": 0, "metin_reddi": 0, "bos_parca": 0, "bolunemedi": 0}
+        self._mutabakat_say = {"yukselen": 0, "ad_degisen": 0, "hedefsiz": 0}   # K2 doldurur
         self.ses_izi = None                  # Faz 6 spike (config ses_izi, varsayilan kapali): ses_izi_kur ile baglanir
         self._satir_no = 0
         self._klip_satir = {}                # klip_no -> satir (karar, kesim; kapanmis parcadakiler dahil, tavanli)
         self._satir_parca = {}               # satir id -> kapanmis parcanin sirasi
         self._parca_veri = {}                # sira -> parca verisi (gec karar/kesim; _isle ayni nesneyi yazar)
         self._kesimler = {}                  # ust klip_no -> {"son", "gelen", "parcalar": [satir]}
+        self._kesim_geri = OrderedDict()     # ust klip_no -> [cumle]: ses.py parcada geri aldigi gercek tekrar
         self._kesilen = set()                # parcalari yerine konmus ust klip_no'lar
         self._gec_kesim = OrderedDict()      # ust klip_no -> [parca satir]: sure doldu, ozgun satir 'A → B' kaldi,
                                              # parcalar gec gelirse ikisi gelince ozgunun yerine gecer
@@ -1079,6 +1117,18 @@ class Motor:
                      "kaynak": self.kaynak, "sablon": self.sablon, "sablon_neden": self.sablon_neden})
         if self.davet:                        # terim kaniti (toplanti sonu ogrenme, Motor.yukle ile devam)
             meta["davet"] = self.davet
+        if (getattr(self.konusmaci, "esik", None) or {}).get("ses_defteri"):   # K1/K5 gorunurluk alanlari (bayrak 0: meta eskisi gibi)
+            try:
+                if self.ses_sayac_fn is not None:
+                    meta["ses"] = self.ses_sayac_fn()
+                meta["konusmaci_sayac"] = self.konusmaci.sayaclar()
+                meta["kapsama"] = self.konusmaci.kapsama_ozeti()
+                meta["kayip"] = self.konusmaci.kayip_dokumu()[-200:]
+                meta["kesim"] = dict(self._kesim_say)
+                meta["mutabakat"] = dict(self._mutabakat_say)
+                meta["kurtarma_istek"] = dict(self._kurtarma_say)
+            except Exception as e:
+                self.log(f"meta görünürlük alanları yazılamadı: {type(e).__name__}")
         meta.update(ek)
         with open(yol, "w", encoding="utf-8") as f:
             json.dump(meta, f, ensure_ascii=False, indent=1)
@@ -1241,6 +1291,7 @@ class Motor:
             return None
         tur = olay.get("tur")
         with self._iz_kilit:
+            self._defter_cek()
             if tur == "kulaklik":
                 self.kulaklik = olay.get("durum") if olay.get("durum") in (True, False) else None
                 self.konusmaci.kulaklik_ayarla(self.kulaklik)
@@ -1258,10 +1309,27 @@ class Motor:
                 self.ses_olay_sayisi += 1
                 self._bosluk_ekle(olay)
                 return None
+            if tur == "ses_bos":                # metinsiz ses defteri (K1): satir yok, yalniz konusmaciya
+                self.konusmaci.ses_olayi(olay)
+                return None
             if tur != "klip":
                 return None
             self.ses_olay_sayisi += 1
             return self._klip_ekle(olay)
+
+    def _defter_cek(self):
+        """Ses servisinin biriken ses_dusen olaylarini konusmaciya verir. _iz_kilit ALTINDA cagrilir (kilit almaz);
+        etkinlik_al kilitsizdir (kilit sirasi ses._kilit -> _iz_kilit bozulmaz)."""
+        fn = self.ses_defteri_fn
+        if fn is None:
+            return
+        for olay in fn() or []:
+            self.konusmaci.ses_olayi(olay)
+
+    def defter_bosalt(self):
+        """isler: ses servisi durmadan once kalan olaylari bir kez ceker."""
+        with self._iz_kilit:
+            self._defter_cek()
 
     def _bosluk_ekle(self, olay):
         try:
@@ -1300,10 +1368,14 @@ class Motor:
         ust = olay.get("ust_klip")
         if not raw:
             if ust is not None:
-                self._bos_parca(ust)          # metinsiz yeniden kesme parcasi: geldi sayilir, satir yok
+                self._bos_parca(ust, olay.get("parca_sayisi"))          # metinsiz yeniden kesme parcasi: geldi sayilir, satir yok
             return None                       # metinsiz klip: satir yok (karari yok sayilir)
         satir = self._yeni_satir(no, akis, bas, bit, raw, ts=olay.get("ts"), supheli=bool(olay.get("supheli")),
                                  hal_puani=olay.get("hal_puani"), rms=olay.get("rms"))
+        if ust is not None and olay.get("geri_alinan"):
+            self._kesim_geri.setdefault(ust, []).extend(olay["geri_alinan"])
+            while len(self._kesim_geri) > GEC_KESIM_TAVAN:
+                self._kesim_geri.popitem(last=False)
         self._klip_satir[no] = satir
         while len(self._klip_satir) > KLIP_TAVAN:
             self._klip_satir.pop(next(iter(self._klip_satir)))
@@ -1312,9 +1384,9 @@ class Motor:
             self._silinen.add(satir["id"])
             self.log(f"  · yeniden kesme parçası fazladan geldi, atıldı (üst klip {ust})")
         elif ust is not None and ust in self._gec_kesim:
-            self._gec_parca(ust, satir)
+            self._gec_parca(ust, satir, olay.get("parca_sayisi"))
         elif ust is not None and (ust in self._kesimler or ust in self._klip_satir):
-            self._kesim_parcasi(ust, satir)
+            self._kesim_parcasi(ust, satir, olay.get("parca_sayisi"))
         else:
             self._satir_yerlestir(satir)
         return satir
@@ -1441,27 +1513,79 @@ class Motor:
                 if satir is None or satir["id"] in self._silinen:
                     continue                  # metinsiz klip
                 if self._bitiyor or self.yeniden_kes_fn is None or self._satir_bul(satir["id"]) is None:
+                    self._kesim_say["bolunemedi"] += 1
                     self._karar_uygula(self.konusmaci.bolunemedi(k["klip_no"]))
                 else:
-                    kes.append((k["klip_no"], k["bol"]))
+                    kes.append((k["klip_no"], k["bol"], k.get("bol_sahip")))
                 continue
             self._karar_uygula(k)
         return kes
 
+    def _kurtarma_topla(self, simdi):
+        """K3: konusmacinin kurtarma istekleri. _iz_kilit ALTINDA cagrilir; bitiste ya da kurtar_fn yokken bos."""
+        if self._bitiyor or self.kurtar_fn is None:
+            return []
+        fn = getattr(self.konusmaci, "kurtarma_istekleri", None)
+        if fn is None:
+            return []
+        try:
+            return list(fn(simdi) or [])
+        except Exception as e:
+            self.log(f"✖ kurtarma istekleri alınamadı: {type(e).__name__}")
+            return []
+
+    def _kurtarmalari_yap(self, istekler):
+        """K3: SesServisi.kurtar _iz_kilit DISINDA (kilit sirasi ses._kilit -> _iz_kilit); None ya da hata ise kilit
+        altinda Konusmaci.kurtarma_iptal. Sonuc daha sonra normal klip / ses_bos olayi olarak gelir."""
+        for r in istekler:
+            fn = self.kurtar_fn
+            self._kurtarma_say["istek"] += 1
+            sonuc = None
+            try:
+                if fn is not None:
+                    sonuc = fn(r["akis"], r["ornek_bas"], r["ornek_bit"])
+            except Exception as e:
+                self.log(f"✖ kurtarma hatası: {type(e).__name__}")       # ad/metin yok
+                sonuc = None
+            if sonuc is None:
+                with self._iz_kilit:
+                    self._kurtarma_say["iptal"] += 1
+                    try:
+                        self.konusmaci.kurtarma_iptal(r.get("akis"), r.get("ornek_bas"))
+                    except Exception as e:
+                        self.log(f"✖ kurtarma iptali işlenemedi: {type(e).__name__}")
+
     def _kesimleri_yap(self, kes):
         """bol kararlari: SesServisi.yeniden_kes; False ise Konusmaci.bolunemedi ('A → B')."""
-        for no, an in kes:
+        for no, an, sahip in kes:
+            self._kesim_say["istek"] += 1
+            cok = isinstance(an, (list, tuple))
+            sonuc = None
             try:
-                tamam = bool(self.yeniden_kes_fn(no, an)) if self.yeniden_kes_fn else False
+                if not self.yeniden_kes_fn:
+                    sonuc = False
+                elif cok and sahip is not None:       # plan sahipleri (opak): ses.py tekrar suzgeci gercek tekrari ayirir
+                    sonuc = self.yeniden_kes_fn(no, an, sahip)
+                else:
+                    sonuc = self.yeniden_kes_fn(no, an)
+                tamam = bool(sonuc)
             except Exception as e:
                 self.log(f"✖ yeniden kesme hatası: {e!r}")
                 tamam = False
+            beklenen = len(sonuc) + 1 if cok and tamam and isinstance(sonuc, (list, tuple)) else 2
             with self._iz_kilit:
                 if tamam and not self._bitiyor:
                     if no not in self._kesilen:
-                        self._kesimler.setdefault(no, {"son": saat.simdi() + KESIM_BEKLE_SN, "gelen": 0,
-                                                       "parcalar": []})
+                        k = self._kesimler.setdefault(no, {"son": saat.simdi() + KESIM_BEKLE_SN, "gelen": 0,
+                                                           "parcalar": [], "beklenen": 2, "cok": False})
+                        if cok:
+                            k["beklenen"] = max(k.get("beklenen", 2), beklenen)
+                            k["cok"] = True
+                            k["son"] = saat.simdi() + KESIM_BEKLE_SN + KESIM_PARCA_EK_SN * (k["beklenen"] - 2)
+                            if k["gelen"] >= k["beklenen"]:       # parcalar kayittan once gelmisti
+                                self._kesim_tamamla(no)
                 else:
+                    self._kesim_say["bolunemedi"] += 1
                     self._karar_uygula(self.konusmaci.bolunemedi(no))
 
     @staticmethod
@@ -1579,24 +1703,29 @@ class Motor:
         self._olay("satir_guncelle", dict(satir, gorunen=gorunen_ad(satir)))
 
     # --- yeniden kesme ---
-    def _bos_parca(self, ust):
+    def _bos_parca(self, ust, beklenen=None):
         """Metni bos gelen yeniden kesme parcasi (STT bu yarida bir sey duymadi): parca geldi sayilir; diger parca
         ozgun satirin tamamini tasir."""
         if ust in self._kesilen:
             return
+        self._kesim_say["bos_parca"] += 1
         if ust in self._gec_kesim:
-            self._gec_parca(ust, None)
+            self._gec_parca(ust, None, beklenen)
         elif ust in self._kesimler or ust in self._klip_satir:
-            self._kesim_parcasi(ust, None)
+            self._kesim_parcasi(ust, None, beklenen)
 
-    def _kesim_parcasi(self, ust, satir):
+    def _kesim_parcasi(self, ust, satir, beklenen=None):
         k = self._kesimler.get(ust)
         if k is None:
-            k = self._kesimler[ust] = {"son": saat.simdi() + KESIM_BEKLE_SN, "gelen": 0, "parcalar": []}
+            k = self._kesimler[ust] = {"son": saat.simdi() + KESIM_BEKLE_SN, "gelen": 0, "parcalar": [],
+                                       "beklenen": 2, "cok": False}
+        k["beklenen"] = max(k.get("beklenen", 2), int(beklenen or 2))
+        if beklenen:
+            k["cok"] = True                  # N+1 parcali kesim: metin tutarliligi denetlenir
         k["gelen"] += 1
         if satir is not None:
             k["parcalar"].append(satir)
-        if k["gelen"] >= 2:
+        if k["gelen"] >= k["beklenen"]:
             self._kesim_tamamla(ust)
 
     def _kesim_tamamla(self, ust):
@@ -1608,9 +1737,11 @@ class Motor:
             return
         eski = self._klip_satir.get(ust)
         yeni = sorted((s for s in k["parcalar"] if s["id"] not in self._silinen), key=lambda s: s["bas"])
-        if k["gelen"] < 2 or not yeni:
-            if k["gelen"] < 2:
-                self._gec_kesim[ust] = {"gelen": k["gelen"], "parcalar": list(k["parcalar"])}
+        beklenen = k.get("beklenen", 2)
+        if k["gelen"] < beklenen or not yeni:
+            if k["gelen"] < beklenen:
+                self._gec_kesim[ust] = {"gelen": k["gelen"], "parcalar": list(k["parcalar"]), "beklenen": beklenen,
+                                        "cok": k.get("cok", False)}
                 while len(self._gec_kesim) > GEC_KESIM_TAVAN:
                     self._gec_kesim.popitem(last=False)
                 if k["parcalar"]:
@@ -1618,19 +1749,34 @@ class Motor:
                              "korunuyor ('A → B')")
             else:
                 self._kesilen.add(ust)
+            self._kesim_say["bolunemedi"] += 1
             self._karar_uygula(self.konusmaci.bolunemedi(ust))
             return
         self._kesilen.add(ust)
+        if k.get("cok") and eski is not None and self._satir_bul(eski["id"]) is not None \
+                and not self._kesim_tutarli(ust, eski, yeni):
+            for s in yeni:
+                self._silinen.add(s["id"])
+            self.log(f"  · yeniden kesme parçalarının metni özgün metni taşımıyor; özgün satır korunuyor "
+                     f"(üst klip {ust})")
+            self._kesim_say["metin_reddi"] += 1
+            self._kesim_say["bolunemedi"] += 1
+            self._karar_uygula(self.konusmaci.bolunemedi(ust))
+            return
+        self._kesim_say["tamam"] += 1
         self._yerine_koy(eski, yeni)
 
-    def _gec_parca(self, ust, satir):
+    def _gec_parca(self, ust, satir, beklenen=None):
         """Suresi dolmus kesimin gec parcasi: ozgun satir ('A → B', tum metin) hala duruyorsa iki parca gelince onunla
         degisir (kapanmis parcadaysa parca yeniden yazilir); ozgun satir yoksa parcalar atilir. Asla ayri satir olmaz."""
         g = self._gec_kesim[ust]
+        g["beklenen"] = max(g.get("beklenen", 2), int(beklenen or 2))
+        if beklenen:
+            g["cok"] = True
         g["gelen"] += 1
         if satir is not None:
             g["parcalar"].append(satir)
-        if g["gelen"] < 2:
+        if g["gelen"] < g["beklenen"]:
             return
         del self._gec_kesim[ust]
         bekleyen = g["parcalar"]
@@ -1643,8 +1789,20 @@ class Motor:
             self.log(f"  · geç gelen yeniden kesme parçaları atıldı (üst klip {ust}: "
                      + ("parçalar boş, özgün satır kaldı)" if not yeni else "özgün satır yok)"))
             return
+        if g.get("cok") and not self._kesim_tutarli(ust, eski, yeni):
+            self._kesim_say["metin_reddi"] += 1
+            for s in bekleyen:
+                self._silinen.add(s["id"])
+            self.log(f"  · geç gelen yeniden kesme parçalarının metni özgün metni taşımıyor; atıldı (üst klip {ust})")
+            return
         self.log(f"  · geç gelen yeniden kesme parçaları özgün satırın yerine yazıldı (üst klip {ust})")
         self._yerine_koy(eski, yeni)
+
+    def _kesim_tutarli(self, ust, eski, yeni):
+        """Parcalar ozgun satirin metnini tasiyor mu? ses.py'nin parcalarda geri aldigi gercek tekrar cumleleri (ust
+        klipte DUSEN cumlenin yazimi) _metin_tutarli'ya ayri verilir: uydurma sayilmaz ama ozgun sozun kaybini da
+        gizlemez."""
+        return _metin_tutarli(eski.get("text", ""), [s.get("text", "") for s in yeni], self._kesim_geri.get(ust, ()))
 
     def _yerine_koy(self, eski, yeni):
         """Ozgun satiri (eski) parca satirlariyla degistirir; ozgun satir yoksa (atildi) parcalar ayri satir olur."""
@@ -1677,6 +1835,7 @@ class Motor:
             except Exception as e:
                 self.log(f"✖ altyazı okuması işlenemedi: {e!r}")
                 return
+            self._defter_cek()
             kes = self._kararlari_isle(self.konusmaci.kontrol(saat.simdi()))
         self._kesimleri_yap(kes)
 
@@ -1895,7 +2054,9 @@ class Motor:
         saat.adim_denetle()                              # duvar saati sicradiysa bir kez loglar (zaman cizelgesi etkilenmez)
         simdi = saat.simdi()
         with self._iz_kilit:
+            self._defter_cek()
             kes = self._kararlari_isle(self.konusmaci.kontrol(simdi))
+            kurtar = self._kurtarma_topla(simdi)
             for ust in [u for u, k in self._kesimler.items() if simdi >= k["son"]]:
                 self._kesim_tamamla(ust)
             self._kapsama_denetle(simdi)
@@ -1907,6 +2068,7 @@ class Motor:
             elif self.mevcut and self.mevcut_bas is not None and simdi - self.mevcut_bas >= PARCA_SURE_SN:
                 self.parca_kapat("süre")
         self._kesimleri_yap(kes)
+        self._kurtarmalari_yap(kurtar)
 
     def _uzun_bekliyor_mu(self, s):
         """Faz 3: satirin araligi icin uzun pencere sonucu henuz gelmedi mi (uzun pencere acikken; ses klibi, supheli degil)."""
@@ -1983,6 +2145,7 @@ class Motor:
             if bekleyen:
                 self._kapanis_zorla(kp, bekleyen)
             kp["kon_tamam"] = True                   # konusmaci beklemesi bitti (eski davranista parca burada kapanirdi)
+            self._kapanis_mutabakat(kp)
         uzun = [s for s in self.mevcut if s["id"] in kp["sinir"] and self._uzun_bekliyor_mu(s)]
         if uzun and simdi < kp.get("uzun_son", simdi):
             return                                   # Faz 3: uzun pencere sonucu en fazla UZUN_BEKLE_SN beklenir
@@ -1999,6 +2162,7 @@ class Motor:
             if self.konusmaci.bekleyen() <= self.konusmaci.bekleyen(bas - 1e-3, bit + 1e-3):
                 eski, self._bitiyor = self._bitiyor, True          # zorlanan kapanista yeniden kesme yok
                 try:
+                    self._defter_cek()
                     self._kararlari_isle(self.konusmaci.bitir())
                 finally:
                     self._bitiyor = eski
@@ -2032,11 +2196,59 @@ class Motor:
                 self._kapanis = {"neden": neden, "son": simdi + KAPANIS_BEKLE_SN, "sinir": sinir}
                 if uzun:
                     self._kapanis.update(uzun_son=simdi + UZUN_BEKLE_SN, kon_tamam=not kon)
+                    if not kon:
+                        self._kapanis_mutabakat(self._kapanis)
                 return
             self._parca_kapat_simdi(neden, sinir)
 
+    def _mutabakat_uygula(self, bas_e, bit_e):
+        """K2: parca yazilmadan once konusmacinin mutabakat kararlari (yukselen / ad_degisen) satirlara yerinde uygulanir.
+        Kesim/gec kesim/kesilen klipler elenir (hedefsiz). Hata parca kapanisini engellemez; log'a ad/metin girmez."""
+        fn = getattr(self.konusmaci, "mutabakat", None)
+        if fn is None:
+            return
+        try:
+            with self._iz_kilit:                         # RLock: cagiranlar zaten tutuyorsa ic ice alma guvenli
+                hedef = set()
+                for no, sat in self._klip_satir.items():
+                    if (sat is None or sat["id"] in self._silinen or no in self._kesimler or no in self._gec_kesim
+                            or no in self._kesilen):
+                        continue
+                    hedef.add(no)
+                for g in list(self._kesimler.values()) + list(self._gec_kesim.values()):
+                    for p in g["parcalar"]:
+                        hedef.discard(p.get("klip_no"))
+                kararlar = fn(bas_e, bit_e, hedef) or []
+                for k in kararlar:
+                    no = k.get("klip_no")
+                    alan = k.get("mutabakat")
+                    if alan not in ("yukselen", "ad_degisen"):
+                        alan = None
+                    elen = (no in self._kesimler or no in self._gec_kesim or no in self._kesilen
+                            or any(p.get("klip_no") == no for g in self._kesimler.values() for p in g["parcalar"])
+                            or any(p.get("klip_no") == no for g in self._gec_kesim.values() for p in g["parcalar"]))
+                    satir = self._klip_satir.get(no)
+                    if elen or satir is None or satir["id"] in self._silinen or alan is None:
+                        self._mutabakat_say["hedefsiz"] += 1
+                        continue
+                    self._karar_uygula(k)
+                    if satir["id"] in self._silinen:
+                        self._mutabakat_say["hedefsiz"] += 1
+                        continue
+                    self._mutabakat_say[alan] += 1
+        except Exception as e:
+            self.log(f"! mutabakat atlandı: {type(e).__name__}")
+
+    def _kapanis_mutabakat(self, kp):
+        """Ertelenmis kapanista mutabakat eski kapanis aninda (konusmaci beklemesi bitince) uygulanir: Faz 3 uzun pencere
+        beklemesi konusmaci kararini degistirmez (kapilar: konusmaci farki 0)."""
+        satirlar = [s for s in self.mevcut if s["id"] in kp["sinir"]]
+        if satirlar and all(isinstance(s.get("bas"), (int, float)) for s in satirlar):
+            self._mutabakat_uygula(min(s["bas"] for s in satirlar), max(s.get("bit", s["bas"]) for s in satirlar))
+        kp["mutabakat_tamam"] = True
+
     def _parca_kapat_simdi(self, neden, sinir):
-        self._kapanis = None
+        kp, self._kapanis = self._kapanis, None
         if sinir is None:
             satirlar, kalan = self.mevcut, []
         else:
@@ -2044,6 +2256,9 @@ class Motor:
             kalan = [s for s in self.mevcut if s["id"] not in sinir]
         if not satirlar:
             return
+        mut_tamam = kp is not None and kp.get("mutabakat_tamam") and sinir is not None and sinir is kp.get("sinir")
+        if not mut_tamam and all(isinstance(s.get("bas"), (int, float)) for s in satirlar):
+            self._mutabakat_uygula(min(s["bas"] for s in satirlar), max(s.get("bit", s["bas"]) for s in satirlar))
         self.parca_no += 1
         if all(isinstance(s.get("bas"), (int, float)) for s in satirlar):
             bas_e = min(s["bas"] for s in satirlar)
@@ -2579,6 +2794,7 @@ class Motor:
         listesini dondurur (onay akisi yok)."""
         with self._iz_kilit:
             self._bitiyor = True
+            self._defter_cek()
             self._kararlari_isle(self.konusmaci.bitir())
             for ust in list(self._kesimler):
                 self._kesim_tamamla(ust)
@@ -2951,12 +3167,13 @@ def kaynak_satiri_bulucu(satirlar, esik=0.3):
     Kelime kokleri ortakligi olculur; sorumlu verilirse onun kendi satiri hafifce one alinir
     ('ben yaparim' diyen kisi)."""
     dizin = [(s, _kokler(s.get("text", ""))) for s in satirlar if s.get("text")]
+    bitisik = _bitisik_kesin_ciftler([s for s, _ in dizin])
 
     def bul(metin, sorumlu=None):
         mk = _kokler(metin) - {"ve", "ile", "icin", "olan", "olarak", "yapil", "edil"}
         if not mk or not dizin:
             return None
-        en_iyi, en_puan = None, 0.0
+        en_iyi, en_puan, en_ham = None, 0.0, 0.0
         for s, kk in dizin:
             ham = len(mk & kk) / len(mk)
             if ham < esik:
@@ -2966,9 +3183,35 @@ def kaynak_satiri_bulucu(satirlar, esik=0.3):
             if sorumlu and kim and normalize(sorumlu).split()[:1] == normalize(kim).split()[:1]:
                 puan += 0.1
             if puan > en_puan:
-                en_iyi, en_puan = s, puan
+                en_iyi, en_puan, en_ham = s, puan, ham
+        # VAD bir cumleyi duraklamada ikiye bolerse ('... 127 icin yarin' | 'gonderecegim'): ayni kesin konusmacinin
+        # bitisik iki satiri, en iyi satirin TEK BASINA karsilamadigi kokleri de karsiliyorsa kaynak birlesik satirdir
+        for b, s1, kk in bitisik:
+            if en_iyi is s1 and len(mk & kk) / len(mk) > en_ham:
+                return b
         return en_iyi
     return bul
+
+
+BITISIK_SN = 1.0        # kaynak satir birlesimi: ayni kesin konusmacinin satirlari arasi en cok bu kadar sessizlik
+
+
+def _bitisik_kesin_ciftler(satirlar):
+    """Zaman sirasinda art arda gelen, ayni konusmaciya KESIN (kesin_ad_mi, cakisma degil) yazilmis ve arasi
+    <= BITISIK_SN olan satir ciftleri -> [(birlesik_satir, ilk_satir, kokler)]. Birlesik satir ilk satirin kopyasidir
+    (ts, speaker, spk_guven ondan), metni iki satirin metni; uzun_belirsiz kelimeleri birlesir (⟨⟩ kanit sayilmaz)."""
+    sirali = sorted((s for s in satirlar if isinstance(s.get("bas"), (int, float)) and isinstance(s.get("bit"), (int, float))),
+                    key=lambda s: s["bas"])
+    out = []
+    for s1, s2 in zip(sirali, sirali[1:]):
+        if not (kesin_ad_mi(s1) and kesin_ad_mi(s2)) or s1.get("cakisma") or s2.get("cakisma"):
+            continue
+        if str(s1.get("speaker") or "") != str(s2.get("speaker") or "") or s2["bas"] - s1["bit"] > BITISIK_SN:
+            continue
+        b = dict(s1, text=f"{s1.get('text') or ''} {s2.get('text') or ''}".strip(), bit=s2["bit"],
+                 uzun_belirsiz=list(s1.get("uzun_belirsiz") or []) + list(s2.get("uzun_belirsiz") or []) or s1.get("uzun_belirsiz"))
+        out.append((b, s1, _kokler(b["text"])))
+    return out
 
 
 def kaynak_bulucu(satirlar, esik=0.3):

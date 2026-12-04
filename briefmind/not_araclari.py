@@ -144,6 +144,84 @@ def ara(sorgu, kok=None, en_fazla=200):
     return sonuc[:en_fazla]
 
 
+_GECMIS_ONBELLEK = {}          # klasor -> (anahtar, belgeler); yalniz bellek, diske yazilmaz
+
+
+def _gecmis_anahtar(k):
+    """Klasor + icindeki kaynak dosyalarin mtime'lari (dosyaya ekleme klasor mtime'ini degistirmez)."""
+    anahtar = []
+    for ad in (".", "meta.json", "not.md", "altyazi.jsonl", "parcalar"):
+        try:
+            anahtar.append(os.stat(os.path.join(k, ad)).st_mtime_ns)
+        except OSError:
+            anahtar.append(0)
+    return tuple(anahtar)
+
+
+def _not_belgeleri(not_md):
+    """not.md -> [(ts, metin)]: damgali (⏱) her satir ayri; damgasiz satirlar bolum (baslik) basina tek belge."""
+    sonuc, baslik, damgasiz = [], "", []
+
+    def bosalt():
+        if damgasiz:
+            sonuc.append(("", (baslik + "\n" if baslik else "") + "\n".join(damgasiz)))
+            damgasiz.clear()
+    for satir in not_md.splitlines():
+        s = satir.strip()
+        if s.startswith("#"):
+            bosalt()
+            baslik = s.lstrip("# ").strip()
+            continue
+        ts = re.search(r"⏱(\d{1,2}:\d{2}:\d{2})", s)
+        temiz = KONU_DAMGASI.sub("", s).replace("⏱", "").strip().strip("|-# ")
+        if not temiz or set(temiz) <= set("-:| "):
+            continue
+        if ts:
+            sonuc.append((ts.group(1), (baslik + ": " if baslik else "") + temiz))
+        else:
+            damgasiz.append(temiz)
+    bosalt()
+    return sonuc
+
+
+def gecmis_belgeleri(kok=None):
+    """Tum toplantilar icin aranabilir belgeler: [{klasor, tarih, baslik, bas, son, metin, tur}]. tur 'transkript':
+    transkript varsa rag.pencereler ile (bas/son = ts); yoksa (saklama sildi / hic yok) tur 'not': not.md'nin damgali
+    satirlari / bolumleri (bas = son = damga, damgasizda ''). Bellek onbellegi klasor+dosya mtime anahtarli; diske yazmaz."""
+    import rag
+    kok = kok or motor_mod.KOK
+    if not os.path.isdir(kok):
+        return []
+    belgeler = []
+    for ad in sorted(os.listdir(kok), reverse=True):
+        k = os.path.join(kok, ad)
+        if not os.path.isdir(k):
+            continue
+        anahtar = _gecmis_anahtar(k)
+        onceki = _GECMIS_ONBELLEK.get(k)
+        if onceki and onceki[0] == anahtar:
+            belgeler += onceki[1]
+            continue
+        meta = _meta(k)
+        if not meta:
+            _GECMIS_ONBELLEK.pop(k, None)
+            continue
+        ortak = {"klasor": k, "tarih": meta.get("tarih", ""), "baslik": meta.get("baslik", ad)}
+        satirlar = [] if meta.get("transkript_silindi") else transkript_satirlari(k)
+        yeni = [dict(ortak, bas=p["bas"], son=p["son"], metin=p["metin"], tur="transkript")
+                for p in rag.pencereler(satirlar)]
+        if not yeni:
+            try:
+                with open(os.path.join(k, "not.md"), encoding="utf-8") as f:
+                    not_md = f.read()
+            except OSError:
+                not_md = ""
+            yeni = [dict(ortak, bas=ts, son=ts, metin=m, tur="not") for ts, m in _not_belgeleri(not_md)]
+        _GECMIS_ONBELLEK[k] = (anahtar, yeni)
+        belgeler += yeni
+    return belgeler
+
+
 _SAHIPSIZ = ("", "-", "belirsiz", "?")
 
 
