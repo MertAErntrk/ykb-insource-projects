@@ -89,31 +89,55 @@ class _PencereIzleyici:
     """Toplanti penceresi (Ayril dugmesi) hala var mi? toplanti_penceresi_var() UIA yuruyusudur (Teams buyukken > 1,8 sn):
     okuma dongusunde calisirsa her seferinde okuma boslugu acar (gercek toplanti: 347 satirin 298'i kapsama_yok).
     Bu yuzden ayri thread'de, yalniz panel okunamiyorken (hizli_sn) ya da en az yavas_sn'de bir calisir; dongu yalniz
-    onbellekteki sonuca bakar. adim() -> True: pencere yok_sn'dir yok (toplanti bitti)."""
+    onbellekteki sonuca bakar. adim() -> True: pencere yok_sn'dir yok (toplanti bitti).
+    koruma (config pencere_korumasi): yakalayici.toplanti_suruyor kullanilir (simge durumundaki toplanti penceresi suruyor
+    sayilir, UIA hatasi 'bilinmiyor'), altyazi okunurken (hazir) toplanti bitmis sayilmaz. Arka arkaya HATA_YOK_SAYISI
+    hata 'yok' sayilir (kalici hata otomatik bitisi sonsuza dek engellemesin). koruma=False: eski davranis birebir."""
 
-    def __init__(self, hizli_sn, yavas_sn, yok_sn):
+    HATA_YOK_SAYISI = 6
+
+    def __init__(self, hizli_sn, yavas_sn, yok_sn, koruma=False):
         self.hizli_sn, self.yavas_sn, self.yok_sn = hizli_sn, yavas_sn, yok_sn
+        self.koruma = bool(koruma)
         self._is = _UIAIsi("pencere")
         self._son_istek = saat.simdi()
         self.deger = None                   # son kesin sonuc: True/False | None (henuz yok)
         self._yok_bas = None                # ardisik 'yok' sonuclarinin ilk bitis ani
+        self._hata_sayisi = 0
         self.kontrol_sayisi = 0
+        if self.koruma:
+            try:
+                yakalayici_mod.toplanti_hwnd_sifirla()
+            except Exception:
+                pass
 
     def adim(self, hazir):
         bitti, sonuc, hata = self._is.sonuc_al()
         simdi = saat.simdi()
         if bitti:
             self._son_istek = simdi             # aralik denetimin BITISINDEN sayilir (yavas yuruyus ard arda donmesin)
+        if bitti and self.koruma:
+            if hata is None:
+                self._hata_sayisi = 0
+            else:
+                self._hata_sayisi += 1
+                if self._hata_sayisi >= self.HATA_YOK_SAYISI:
+                    hata, sonuc = None, False
         if bitti and hata is None:
             self.deger = bool(sonuc)
             self._yok_bas = None if self.deger else (self._yok_bas or simdi)
+        if self.koruma and hazir:
+            self._yok_bas = None                # altyazi okunuyor: toplanti suruyor (dugme bu an bulunamasa da)
         if self.deger is False and self._yok_bas is not None and simdi - self._yok_bas >= self.yok_sn:
             return True
         aralik = self.hizli_sn if (not hazir or self.deger is False) else self.yavas_sn
         if not self._is.calisiyor and simdi - self._son_istek >= aralik:
             self._son_istek = simdi
             self.kontrol_sayisi += 1
-            self._is.baslat(lambda: yakalayici_mod.toplanti_penceresi_var())
+            if self.koruma:
+                self._is.baslat(lambda: yakalayici_mod.toplanti_suruyor())
+            else:
+                self._is.baslat(lambda: yakalayici_mod.toplanti_penceresi_var())
         return False
 
 
@@ -395,11 +419,13 @@ class YakalamaIsi(QtCore.QThread):
                 self.durum.emit("Teams'te altyazı bekleniyor…")
                 bekleme_bas, deneme, ipucu_verildi = saat.simdi(), 0, False
                 # UIA yuruyusleri (pencere denetimi, altyazi acma/dil) ayri thread'de: okuma dongusu hic bloke olmaz
-                pencere = _PencereIzleyici(self.PENCERE_HIZLI_SN, self.PENCERE_YAVAS_SN, self.PENCERE_YOK_SN)
+                koruma = bool(self.ayar.get("pencere_korumasi", True))
+                pencere = _PencereIzleyici(self.PENCERE_HIZLI_SN, self.PENCERE_YAVAS_SN, self.PENCERE_YOK_SN,
+                                           koruma=koruma)
                 ac_isi, dil_isi = _UIAIsi("altyazi-ac"), _UIAIsi("altyazi-dil")
                 yavas = _YavasDongu(2 * yakalayici_mod.OKUMA_ARALIK, self.DONGU_YAVAS_SN, self._olay_log)
                 onceki_bas, uyku_sn = None, 0.0
-                kapandi_bildirildi = False
+                kapandi_bildirildi = tutma_loglandi = False
                 while not self._dur:
                     dongu_bas = time.monotonic()
                     periyot = None if onceki_bas is None else dongu_bas - onceki_bas
@@ -428,7 +454,7 @@ class YakalamaIsi(QtCore.QThread):
                     # --- toplanti penceresi kapandi mi? (altyazi olmadan bitisi anlamak icin): ayri thread, onbellekli sonuc
                     pencere_bitti = bool(basladi and self.ses_servisi and pencere.adim(y.hazir))
                     if basladi and self.ses_servisi and not pencere_bitti:
-                        if pencere.deger is False and not kapandi_bildirildi:
+                        if pencere.deger is False and not (koruma and y.hazir) and not kapandi_bildirildi:
                             kapandi_bildirildi = True
                             self.toplanti_kapandi.emit()
                         elif pencere.deger:
@@ -464,7 +490,15 @@ class YakalamaIsi(QtCore.QThread):
                         self.olay.emit("log", "altyazı bulundu, yakalama başladı.")
                     self.motor.kontrol()
                     ek = " — STT yok, transkript eksik" if stt_kesik else ""
-                    if basladi and y.kayip_saniye() > 0:
+                    if basladi and y.kayip_saniye() > 0 and koruma and pencere.deger is True:
+                        # altyazi okunamiyor ama toplanti penceresi var (kucultuldu / ekran paylasiliyor): kayit surer;
+                        # pencere gercekten kapaninca (deger False) asagidaki sayac kaldigi yerden isler
+                        if not tutma_loglandi:
+                            tutma_loglandi = True
+                            self.olay.emit("log", "altyazı okunamıyor ama Teams toplantısı sürüyor (pencere küçültülmüş "
+                                                  "ya da ekran paylaşılıyor olabilir); kayıt devam ediyor.")
+                        self.durum.emit(f"Altyazı görünmüyor — toplantı sürüyor, kayıt devam ediyor{ek}")
+                    elif basladi and y.kayip_saniye() > 0:
                         kalan = int(self.otobitir - y.kayip_saniye())
                         if kalan <= 0:
                             self.olay.emit("log", "altyazı kayboldu, toplantı bitti kabul edildi.")
@@ -640,23 +674,68 @@ class ArkaIs(QtCore.QThread):
 
 
 def takvim_sorgula():
-    """Teams penceresindeki toplanti adi (UIA) + Outlook takvimi (COM) -> {"teams_adi", "secilen", "adaylar", "skor"}.
-    ArkaIs(takvim_sorgula, uia=True) ile calistirilir; UIA/COM hatasi bos sonuc verir (asla firlatmaz)."""
-    teams_adi = ""
+    """Teams'te o an katilinan toplantilarin adlari (UIA, Ayril dugmeli pencereler) + Outlook takvimi (COM) ->
+    {"teams_adi" (on plandaki), "teams_adlari", "secilen", "adaylar", "skor"}. ArkaIs(takvim_sorgula, uia=True) ile
+    calistirilir; UIA/COM hatasi bos sonuc verir (asla firlatmaz). Ana pencere/sohbet basligi ad sayilmaz (eskiden
+    'Sohbet | Kisi' basligindaki kisi adi toplanti adi sanilabiliyordu)."""
+    teams_adlari = []
     try:
-        from yakalayici import teams_pencere_basliklari, toplanti_adi_cikar
-        for b in teams_pencere_basliklari():
-            ad = toplanti_adi_cikar(b)
-            if ad:
-                teams_adi = ad
-                break
+        teams_adlari = list(yakalayici_mod.toplanti_pencere_adlari())
     except Exception:
         pass
+    teams_adi = teams_adlari[0] if teams_adlari else ""
     try:
         secilen, adaylar, skor = outlook.toplanti_esle(teams_adi)
     except Exception:
         secilen, adaylar, skor = None, [], 0.0
-    return {"teams_adi": teams_adi, "secilen": secilen, "adaylar": adaylar, "skor": skor}
+    return {"teams_adi": teams_adi, "teams_adlari": teams_adlari, "secilen": secilen, "adaylar": adaylar,
+            "skor": skor}
+
+
+ESLESME_ESIGI = 0.55                       # outlook.toplanti_esle ile ayni
+
+
+def toplanti_secenekleri(sonuc, simdi=None):
+    """takvim_sorgula sonucu -> (secenekler, varsayilan, emin). Qt'siz, saf.
+    secenekler: takvimde eslesmeyen Teams toplantilari ({"baslik", "katilimcilar": [], "teams": True}) + takvim
+    adaylari (sirali). Teams'te acik olanlar "acik": True tasir (liste etiketi). varsayilan: on plandaki Teams
+    toplantisinin karsiligi; Teams'te toplanti yoksa su an suren (en son baslayan) takvim kaydi, o da yoksa en yakin
+    kayit; secenek yoksa -1. emin: tek makul secenek (Baslat'ta sorulmaz): Teams'te tek toplanti acik ve takvimdeki
+    karsiligi belirsiz degil, ya da Teams adi yokken su an suren tek takvim kaydi."""
+    simdi = simdi or dt.datetime.now()
+    adaylar = [dict(a) for a in (sonuc.get("adaylar") or [])]
+    secilen = sonuc.get("secilen")
+    sec_i = next((k for k, a in enumerate(sonuc.get("adaylar") or []) if a is secilen), -1)
+    adlar = list(sonuc.get("teams_adlari") or ([sonuc["teams_adi"]] if sonuc.get("teams_adi") else []))
+    teams_disi, hedefler, belirsiz = [], [], False
+    for j, ad in enumerate(adlar):
+        if j == 0 and sec_i >= 0:
+            hedefler.append(adaylar[sec_i])
+            continue
+        skorlu = sorted(((outlook._benzerlik(ad, a["baslik"]), k) for k, a in enumerate(adaylar)), reverse=True)
+        if skorlu and skorlu[0][0] >= ESLESME_ESIGI:
+            hedefler.append(adaylar[skorlu[0][1]])
+            if j == 0:
+                belirsiz = True              # toplanti_esle emin olamadi (iki benzer takvim kaydi): sor
+        else:
+            e = {"baslik": ad, "katilimcilar": [], "teams": True}
+            teams_disi.append(e)
+            hedefler.append(e)
+    for h in hedefler:
+        h["acik"] = True
+    secenekler = teams_disi + adaylar
+    if not secenekler:
+        return [], -1, False
+    if hedefler:
+        varsayilan = next(k for k, a in enumerate(secenekler) if a is hedefler[0])
+        return secenekler, varsayilan, len(adlar) == 1 and not belirsiz
+    suren = [k for k, a in enumerate(adaylar) if a["baslangic"] <= simdi <= a["bitis"]]
+    if suren:
+        varsayilan = max(suren, key=lambda k: adaylar[k]["baslangic"])
+        return secenekler, varsayilan, len(suren) == 1
+    varsayilan = min(range(len(adaylar)), key=lambda k: min(abs((adaylar[k]["baslangic"] - simdi).total_seconds()),
+                                                           abs((adaylar[k]["bitis"] - simdi).total_seconds())))
+    return secenekler, varsayilan, len(adaylar) == 1
 
 
 def stt_saglik_testi(adres, model, anahtar, verify):

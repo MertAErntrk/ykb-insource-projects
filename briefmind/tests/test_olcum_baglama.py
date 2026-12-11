@@ -302,7 +302,8 @@ def test_pencere_kapaninca_toplanti_biter(qapp, tmp_path, monkeypatch):
     import yakalayici as yak
     monkeypatch.setattr(yak, "toplanti_penceresi_var", lambda: False)
     loglar, y, isi = _dongu(qapp, tmp_path, monkeypatch, {"sure": 20.0, "hazir_tur": 0},
-                            {"PENCERE_HIZLI_SN": 0.1, "PENCERE_YAVAS_SN": 0.1, "PENCERE_YOK_SN": 0.5})
+                            {"PENCERE_HIZLI_SN": 0.1, "PENCERE_YAVAS_SN": 0.1, "PENCERE_YOK_SN": 0.5},
+                            {"kaynak": "ses", "pencere_korumasi": False})   # eski yol (koruma: altyazi okunurken bitmez)
     assert any("Teams toplantı penceresi kapandı" in m for m in loglar)
     assert y.zamanlar[-1] - y.bas < 10.0                     # sure dolmadan pencere yokluguyla bitti
 

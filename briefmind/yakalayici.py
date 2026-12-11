@@ -771,33 +771,103 @@ _ID_DIL_MENU = "LanguageSpeechMenuControl-id"
 _ID_ALTYAZI_TASMA = "closed-captions-overflow-menu-button"
 
 
-def _toplanti_pencereleri():
+def _toplanti_pencereleri(altyazi_dahil=False):
     """Toplanti penceresi olabilecek Teams pencereleri. Gercek Teams pencereleri 'TeamsWebView'
     sinifindadir ve basligi '... | Microsoft Teams' ile biter; VS Code gibi basliginda 'teams'
-    gecen baska pencereler elenir. Ana pencere (Sohbet/Takvim) sona atilir."""
+    gecen baska pencereler elenir. Ana pencere (Sohbet/Takvim) sona atilir. altyazi_dahil: basliginda
+    'Alt yazilar' gecenler de (sona) eklenir: Teams bazi gorunumlerde toplanti penceresinin basligina da yazar."""
     adaylar = []
     for w in auto.GetRootControl().GetChildren():
         ad = (w.Name or "").lower()
         sinif = (w.ClassName or "")
         teams_mi = sinif == "TeamsWebView" or ad.endswith("microsoft teams") or "| microsoft teams" in ad
-        if not teams_mi or any(k in ad for k in ("alt yaz", "caption")):
+        altyazi = any(k in ad for k in ("alt yaz", "caption"))
+        if not teams_mi or (altyazi and not altyazi_dahil):
             continue
         ana = any(k in ad for k in ("sohbet", "chat", "takvim", "calendar", "etkinlik", "activity", "ekipler"))
-        adaylar.append((1 if ana else 0, 0 if sinif == "TeamsWebView" else 1, w))
+        adaylar.append((1 if (ana or altyazi) else 0, 0 if sinif == "TeamsWebView" else 1, w))
     adaylar.sort(key=lambda x: (x[0], x[1]))
     return [w for _, _, w in adaylar]
 
 
+_SON_TOPLANTI_HWND = [0]     # en son Ayril dugmesi gorulen toplanti penceresi (simge durumundayken agac okunamaz)
+_SON_PENCERE_HATASI = [None]  # son toplanti_penceresi_var cagrisinda UIA hatasi (toplanti_suruyor 'bilinmiyor' sayar)
+
+
 def toplanti_penceresi_var():
     """Salt okunur: acik bir Teams toplanti penceresi (Ayril dugmesi olan) var mi?
-    Altyazi olmadan calisirken toplantinin bittigini anlamak icin."""
+    Altyazi olmadan calisirken toplantinin bittigini anlamak icin. Bulunan pencere hatirlanir (toplanti_suruyor)."""
+    _SON_PENCERE_HATASI[0] = None
     try:
-        for w in _toplanti_pencereleri():
-            if _bul_id(w, "hangup-button", derinlik=30) is not None:
-                return True
-    except Exception:
-        pass
+        for w in _toplanti_pencereleri(altyazi_dahil=True):
+            try:
+                if _bul_id(w, "hangup-button", derinlik=30) is not None:
+                    try:
+                        _SON_TOPLANTI_HWND[0] = int(w.NativeWindowHandle or 0)
+                    except Exception:
+                        pass
+                    return True
+            except Exception as e:           # yuruyus sirasinda oge kayboldu (Teams arayuzu degisiyor): digerine bak
+                _SON_PENCERE_HATASI[0] = e
+    except Exception as e:
+        _SON_PENCERE_HATASI[0] = e
     return False
+
+
+def toplanti_hwnd_sifirla():
+    """Yeni kayit: onceki toplantinin hatirlanan penceresi kullanilmaz."""
+    _SON_TOPLANTI_HWND[0] = 0
+
+
+def _simge_durumunda_acik(hwnd):
+    """Pencere hala var, gorunur ve simge durumunda mi (ekran paylasimi Teams toplanti penceresini kucultur)."""
+    if not hwnd:
+        return False
+    try:
+        return bool(user32.IsWindow(hwnd)) and bool(user32.IsWindowVisible(hwnd)) and bool(user32.IsIconic(hwnd))
+    except Exception:
+        return False
+
+
+def toplanti_suruyor():
+    """Kayit sirasinda (pencere_korumasi): toplanti suruyor mu? True: Ayril dugmesi olan pencere var ya da en son
+    gorulen toplanti penceresi hala acik ve simge durumunda (ekran paylasimi / kucultme: agac okunamaz ama toplanti
+    surer). Dugme bulunamadi ve UIA yuruyusu hata verdiyse istisna: izleyici 'bilinmiyor' sayar, toplantiyi bitirmez."""
+    _SON_PENCERE_HATASI[0] = None
+    if toplanti_penceresi_var():
+        return True
+    if _simge_durumunda_acik(_SON_TOPLANTI_HWND[0]):
+        return True
+    hata = _SON_PENCERE_HATASI[0]
+    if hata is not None:
+        raise RuntimeError(f"toplantı penceresi okunamadı: {type(hata).__name__}")
+    return False
+
+
+def toplanti_pencere_adlari():
+    """O an katilinan (Ayril dugmesi olan) Teams toplanti pencerelerinin adlari, on plandaki once, tekrarsiz.
+    Ad pencere basligindan cikarilir (toplanti_adi_cikar); ana pencere ya da sohbet basligi ad sayilmaz.
+    UIA hatasi veren pencere atlanir (asla firlatmaz)."""
+    adlar = []
+    try:
+        pencereler = _toplanti_pencereleri(altyazi_dahil=True)
+    except Exception:
+        return adlar
+    for w in pencereler:
+        try:
+            if _bul_id(w, "hangup-button", derinlik=30) is None:
+                continue
+            baslik = w.Name or ""
+        except Exception:
+            continue
+        isim = toplanti_adi_cikar(baslik)
+        if isim and isim.lower() not in _ANA_SAYFA_ADLARI and isim not in adlar:
+            adlar.append(isim)
+    return adlar
+
+
+_ANA_SAYFA_ADLARI = ("takvim", "calendar", "etkinlik", "activity", "ekipler", "teams and channels",
+                     "ekipler ve kanallar", "toplantılar", "meetings")
 
 
 def _bul_id(kok, auto_id, derinlik=60):

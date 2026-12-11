@@ -137,6 +137,7 @@ class Pencere(QtWidgets.QMainWindow):
         self._yakalama_acik = False          # Baslat ile acildi; toplanti_bitti (thread finished SONRASI) ile kapanir
         self._bitiriliyor = False            # Bitir'e basildi, thread henuz bitmedi
         self._baslat_bekliyor = False        # takvim sorgusu / kesinti duraklatmasi bitince Baslat devam edecek
+        self._son_kayit_basligi = None       # en son kaydi biten toplantinin adi (sonraki Baslat'ta bayat sayilir)
         self._baslat_takvim = False          # ... ve bekledigi sey takvim sorgusu mu
         self._bekleyen_belirsizler = None    # YakalamaIsi.toplanti_bitti sinyali ile gelir, finished'te islenir
         self._not_uret_aday = False          # 'Notu yeniden uret' icin hazir bir motor var mi
@@ -327,10 +328,13 @@ class Pencere(QtWidgets.QMainWindow):
         self.toplanti_secici.setMinimumWidth(420)
         self.toplanti_secici.lineEdit().setPlaceholderText("Toplantı adı — takvimdeki toplantılar listede")
         self.toplanti_secici.currentIndexChanged.connect(self._toplanti_secildi)
+        self.toplanti_secici.activated.connect(self._toplanti_elle_secildi)
         self.baslik = self.toplanti_secici.lineEdit()          # eski kodla uyum: .text()/.setText()
+        self._oto_baslik = None              # takvim/Teams'ten OTOMATIK yazilan ad (kullanici secmedi): Baslat'ta tazelenir
         b_yenile = QtWidgets.QToolButton()
         b_yenile.setText("⟳")
-        b_yenile.setToolTip("Takvimdeki toplantıları yenile")
+        b_yenile.setToolTip("Toplantıları yenile: takvimde bu saatteki ve Teams'te şu an açık toplantılar")
+        b_yenile.setAccessibleName("Toplantıları yenile")
         b_yenile.clicked.connect(lambda: self.toplantilari_yenile(True))
         ust.addWidget(self.toplanti_secici, 1)
         ust.addWidget(b_yenile)
@@ -1176,57 +1180,85 @@ class Pencere(QtWidgets.QMainWindow):
 
     def _takvim_hata(self, mesaj):
         self.log(f"! takvim okunamadı: {mesaj}")
-        self._takvim_cagir({"teams_adi": "", "secilen": None, "adaylar": [], "skor": 0.0})
+        self._takvim_cagir({"teams_adi": "", "secilen": None, "adaylar": [], "skor": 0.0, "hata": True})
 
     def toplantilari_yenile(self, elle=False):
-        """Bu saatteki takvim toplantilarini acilir listeye doldurur (arka planda: Outlook COM + Teams UIA); Teams
-        penceresindeki adla eslesen varsa onu secer. Yakalama surerken listeye dokunulmaz."""
-        if self._yakalama_suruyor() or self._kapaniyor:
+        """Bu saatteki takvim toplantilarini ve Teams'te su an acik toplantilari acilir listeye doldurur (arka planda:
+        Outlook COM + Teams UIA). Kullanici bir ad secmediyse/yazmadiysa Teams'te acik toplantiyi (yoksa su an sureni)
+        secer. Yakalama surerken listeye dokunulmaz."""
+        if self._kapaniyor:
+            return
+        if self._yakalama_suruyor():
+            if elle:
+                self.log("Kayıt sürerken toplantı listesi değişmez; kayıt bitince yenilenir.")
             return
         self._takvim_getir(lambda sonuc: self._takvim_uygula(sonuc, elle))
 
+    @staticmethod
+    def _secenek_etiketi(a):
+        acik = "  · Teams'te açık" if a.get("acik") else ""
+        if a.get("teams"):
+            return f"Teams  {a['baslik']}{acik}"
+        return f"{a['baslangic']:%H:%M}–{a['bitis']:%H:%M}  {a['baslik']}{acik}"
+
     def _takvim_uygula(self, sonuc, elle=False):
+        """Liste doldurulur. elle (Yenile) ya da ad otomatik yazilmissa (kullanici secmedi/yazmadi): varsayilan
+        secilir; kullanicinin sectigi/yazdigi ad ise zamanlayici yenilemesinde korunur. -> emin (tek makul secenek)."""
         if self._yakalama_suruyor() or self._baslat_bekliyor or self._kapaniyor:
-            return                                       # sonuc gelene kadar yakalama basladiysa liste degismez
-        teams_adi = sonuc.get("teams_adi") or ""
-        secilen, adaylar = sonuc.get("secilen"), sonuc.get("adaylar") or []
+            return False                                 # sonuc gelene kadar yakalama basladiysa liste degismez
+        if sonuc.get("hata") and not elle:
+            return False                                 # gecici COM/UIA hatasi: liste ve ad oldugu gibi kalir
+        teams_adlari = sonuc.get("teams_adlari") or ([sonuc["teams_adi"]] if sonuc.get("teams_adi") else [])
+        secenekler, varsayilan, emin = isler_mod.toplanti_secenekleri(sonuc)
         yazili = self.toplanti_secici.currentText().strip()
+        kullanici = bool(yazili) and yazili != self._oto_baslik
         self.toplanti_secici.blockSignals(True)
         self.toplanti_secici.clear()
-        for a in adaylar:
-            self.toplanti_secici.addItem(f"{a['baslangic']:%H:%M}–{a['bitis']:%H:%M}  {a['baslik']}", a)
+        for a in secenekler:
+            self.toplanti_secici.addItem(self._secenek_etiketi(a), a)
         self.toplanti_secici.blockSignals(False)
-        self._adaylar = adaylar
-        onceki = next((k for k, a in enumerate(adaylar) if a["baslik"] == yazili), -1)
-        if onceki >= 0 and not elle:                    # kullanicinin secimi listede hala var: koru
-            self.toplanti_secici.setCurrentIndex(onceki)
-            self._toplanti_secildi(onceki)
-        elif secilen:
-            i = next((k for k, a in enumerate(adaylar) if a is secilen), 0)
-            self.toplanti_secici.setCurrentIndex(i)
-            self._toplanti_secildi(i)
-        elif adaylar and (elle or not yazili):
-            self.toplanti_secici.setCurrentIndex(0)
-            self._toplanti_secildi(0)
-        elif teams_adi and not yazili:
-            self.toplanti_secici.setEditText(teams_adi)
+        self._adaylar = secenekler
+        onceki = next((k for k, a in enumerate(secenekler) if a["baslik"] == yazili), -1)
+        if kullanici and not elle:                       # kullanicinin secimi/yazdigi ad: koru
+            if onceki >= 0:
+                self.toplanti_secici.setCurrentIndex(onceki)
+                self._toplanti_secildi(onceki)
+            else:
+                self.toplanti_secici.setCurrentIndex(-1)
+                self.toplanti_secici.setEditText(yazili)
+        elif varsayilan >= 0:
+            self.toplanti_secici.setCurrentIndex(varsayilan)
+            self._toplanti_secildi(varsayilan)
+            self._oto_baslik = secenekler[varsayilan]["baslik"]
+        else:                                            # bu saatte toplanti yok: eski (otomatik) ad bayat
+            self.toplanti_secici.setCurrentIndex(-1)
+            self.toplanti_secici.setEditText("")
+            self._oto_baslik = None
             self.ctx = {}
-            self.alt_bilgi.setText("Takvimde eşleşen kayıt yok; ad Teams penceresinden alındı.")
-        elif yazili:
-            self.toplanti_secici.setEditText(yazili)
         if elle:
-            self.log(f"takvim yenilendi: {len(adaylar)} toplantı" + (f", Teams: '{teams_adi}'" if teams_adi else ""))
+            self.log(f"toplantılar yenilendi: takvimde {len(sonuc.get('adaylar') or [])}, "
+                     f"Teams'te açık {len(teams_adlari)} toplantı")
+        return emin
+
+    def _toplanti_elle_secildi(self, i):
+        """Kullanici listeden secti (activated yalniz kullanici etkilesiminde gelir): ad artik otomatik degil."""
+        self._oto_baslik = None
 
     def _toplanti_secildi(self, i):
         if i < 0 or i >= len(getattr(self, "_adaylar", [])):
             return
         a = self._adaylar[i]
-        self.ctx = a
         self.toplanti_secici.setEditText(a["baslik"])
-        self.alt_bilgi.setText(f"{a['baslangic']:%H:%M}–{a['bitis']:%H:%M} · "
-                               + ", ".join(a["katilimcilar"][:6]) + (" …" if len(a["katilimcilar"]) > 6 else ""))
+        if a.get("teams"):                               # takvimde kaydi yok: ad Teams penceresinden
+            self.ctx = {}
+            self.alt_bilgi.setText("Takvimde eşleşen kayıt yok; ad Teams penceresinden alındı.")
+            ctx = {}
+        else:
+            self.ctx = ctx = a
+            self.alt_bilgi.setText(f"{a['baslangic']:%H:%M}–{a['bitis']:%H:%M} · "
+                                   + ", ".join(a["katilimcilar"][:6]) + (" …" if len(a["katilimcilar"]) > 6 else ""))
         if not (self._yakalama_acik or self._yakalama_suruyor() or self._baslat_bekliyor):
-            self._tur_yenile(a["baslik"], a)         # tur davetten (ya da seri hafizasindan) dolar; elle secilen ezilmez
+            self._tur_yenile(a["baslik"], ctx)       # tur davetten (ya da seri hafizasindan) dolar; elle secilen ezilmez
 
     def _toplanti_bilgisi(self, sonuc):
         """O an KATILINAN toplantiyi belirler: Teams penceresindeki ad + takvimden eslesen kayit (sonuc: takvim_sorgula
@@ -1253,16 +1285,18 @@ class Pencere(QtWidgets.QMainWindow):
         d.setWindowTitle("Hangi toplantıdasın?")
         d.setMinimumWidth(520)
         v = QtWidgets.QVBoxLayout(d)
-        bilgi = (f"Teams penceresi: <b>{teams_adi}</b><br>Bu saatte takvimde {len(adaylar)} toplantı var. "
-                 f"Katıldığını seç:") if teams_adi else f"Bu saatte takvimde {len(adaylar)} toplantı var. Katıldığını seç:"
+        import html as _h
+        bilgi = (f"Teams'te açık: <b>{_h.escape(teams_adi)}</b><br>Bu saatte {len(adaylar)} toplantı var. "
+                 f"Katıldığını seç:") if teams_adi else f"Bu saatte {len(adaylar)} toplantı var. Katıldığını seç:"
         et = QtWidgets.QLabel(bilgi)
         et.setWordWrap(True)
         v.addWidget(et)
         liste = QtWidgets.QListWidget(objectName="liste")
         for a in adaylar:
-            liste.addItem(f"{a['baslangic']:%H:%M}–{a['bitis']:%H:%M}  {a['baslik']}   "
-                          f"({len(a['katilimcilar'])} katılımcı)")
-        liste.setCurrentRow(0)
+            ek = f"   ({len(a['katilimcilar'])} katılımcı)" if a.get("katilimcilar") else ""
+            liste.addItem(self._secenek_etiketi(a) + ek)
+        secili = self.toplanti_secici.currentIndex()
+        liste.setCurrentRow(secili if 0 <= secili < len(adaylar) and self._adaylar is adaylar else 0)
         liste.itemDoubleClicked.connect(d.accept)
         v.addWidget(liste)
         yok = QtWidgets.QCheckBox("Hiçbiri — takvimsiz devam et")
@@ -1300,9 +1334,10 @@ class Pencere(QtWidgets.QMainWindow):
             self._durum_uygula()
             return
         yazili = self.toplanti_secici.currentText().strip()
-        if yazili:
-            self._baslat_devam({})                   # secili/yazili baslik: takvim sorgusu gerekmez
+        if yazili and yazili != self._oto_baslik:
+            self._baslat_devam({})                   # kullanicinin sectigi/yazdigi baslik: takvim sorgusu gerekmez
             return
+        # ad yok ya da otomatik yazilmis (bayat olabilir: onceki toplanti bitti, yenisine gecildi): Teams + takvim tazelenir
         self._baslat_bekliyor = self._baslat_takvim = True    # takvim + Teams penceresi (COM/UIA) arka planda
         self.durum.setText("Toplantı adı takvimden aranıyor…")
         self._durum_uygula()
@@ -1331,7 +1366,24 @@ class Pencere(QtWidgets.QMainWindow):
         if self._kapaniyor:
             self._durum_uygula()
             return
-        self._takvim_uygula(sonuc)
+        if not sonuc or sonuc.get("hata"):           # zaman asimi / hata: otomatik ad yalniz az once kaydedilense dusurulur
+            if self.toplanti_secici.currentText().strip() == self._son_kayit_basligi:
+                self.toplanti_secici.setEditText("")
+        else:
+            emin = self._takvim_uygula(sonuc)
+            if not emin and len(self._adaylar) > 1:  # ayni saatte birden cok toplanti (Teams'te ya da takvimde): sor
+                teams_adlari = sonuc.get("teams_adlari") or []
+                secilen = self._toplanti_sor(self._adaylar, ", ".join(teams_adlari) or (sonuc.get("teams_adi") or ""))
+                if secilen is None:
+                    self.toplanti_secici.setCurrentIndex(-1)
+                    self.toplanti_secici.setEditText("")
+                    self.ctx = {}
+                    sonuc = dict(sonuc, secilen=None, adaylar=[])
+                else:
+                    i = next(k for k, a in enumerate(self._adaylar) if a is secilen)
+                    self.toplanti_secici.setCurrentIndex(i)
+                    self._toplanti_secildi(i)
+        self._oto_baslik = None
         self._baslat_devam(sonuc)
 
     def _baslat_devam(self, sonuc):
@@ -1339,7 +1391,7 @@ class Pencere(QtWidgets.QMainWindow):
         i = self.toplanti_secici.currentIndex()
         adaylar = self._adaylar
         if 0 <= i < len(adaylar) and yazili == adaylar[i]["baslik"]:
-            baslik, ctx = adaylar[i]["baslik"], adaylar[i]
+            baslik, ctx = adaylar[i]["baslik"], ({} if adaylar[i].get("teams") else adaylar[i])
         elif yazili:
             baslik, ctx = yazili, {}
         else:
@@ -1614,6 +1666,11 @@ class Pencere(QtWidgets.QMainWindow):
             self._tepsi_eylem = None                  # kayit bitti: "bitir" eylemi bayat
             if self._onerici is not None:             # ayni pencere icin hemen yeniden oneri yok (kapa_sn yok olunca kurulur)
                 self._onerici.bitti(saat.simdi())
+            # biten toplantinin adi kutuda kalir ama artik otomatik/bayat: sonraki Baslat ve yenileme Teams'te acik
+            # toplantiyi arar (eskiden ayni ad yeni toplantiya da yaziliyordu)
+            self._son_kayit_basligi = self._oto_baslik = self.baslik.text().strip() or None
+            if not self._kapaniyor:
+                self._tek_atim(1500, lambda: self.toplantilari_yenile(False))
             if self.motor is None:                    # yakalama motor kurulamadan coktu: sifirla, tekrar denenebilsin
                 self.ilerleme.hide()
                 self._durum_ayarla("Yakalama başlatılamadı", "#DC2626")

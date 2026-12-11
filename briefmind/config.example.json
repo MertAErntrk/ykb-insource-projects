@@ -25,6 +25,7 @@
  "canli_asistan": true,
  "uret_menusu": true,
  "gecmis_soru": true,
+ "pencere_korumasi": true,
  "stt_ipucu": true,
  "stt_repetition_penalty": null,
  "not_sablonu": "genel",
