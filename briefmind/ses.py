@@ -1176,6 +1176,10 @@ class OlcumKaydi:
             kayit = {"no": no, "akis": p["kaynak"], "bas": round(bas, 3), "bit": round(bit, 3),
                      "ornek_bas": ob, "ornek_bit": p.get("ornek_bit"), "sure": round(sure, 2),
                      "ts": p["basla"].strftime("%H:%M:%S") if isinstance(p.get("basla"), dt.datetime) else None}
+            if ob is not None and p.get("v_ornek_bas") is not None:
+                kayit["sesli_ofset"] = int(p["v_ornek_bas"] - ob)
+                if p.get("v_ornek_bit") is not None:
+                    kayit["sesli_son"] = int(p["v_ornek_bit"] - ob)
             if p.get("klip_no") is not None:
                 kayit["klip_no"] = p["klip_no"]
             if p.get("zarf") is not None:
@@ -1806,6 +1810,21 @@ class SesServisi:
         u = self.uzun
         if u is not None and klip_no is not None:
             u.metin_kaydet(klip_no, metin)
+
+    def tam_loopback(self, bas, bit):
+        """Tek saat çapasıyla eksiksiz alınabilen klip. Tampon uçlarını kırpma."""
+        for a in self.akislar:
+            if a.kaynak != "loopback" or not a._capalar:
+                continue
+            ilk, son = round(a.epoch_ornek(bas)), round(a.epoch_ornek(bit))
+            if son <= ilk or abs((son - ilk) / ORNEK - (bit - bas)) > .003:
+                return None
+            if any(ilk < n < son for n, _ in a._capalar):
+                return None
+            x = a.halka.al(ilk, son)
+            if x is not None and len(x) == son - ilk:
+                return normalize_et(x)
+        return None
 
     def ses_al(self, akis, bas, bit):
         """Halka tampondan (akis, epoch araligi) 16 kHz ses; yoksa None (ses izi icin)."""

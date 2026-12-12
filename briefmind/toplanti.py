@@ -118,6 +118,9 @@ def ses_servisi_kur(m, ayar, klasor):
         if ayar.get("ses_izi", False):
             m.ses_izi_kur(ayar, servis.ses_al)
         if servis.baslat():
+            if ayar.get("ayristirma") is True:
+                import ayristirma
+                ayristirma.kur(m, servis, ayar)
             return servis
         neden = "ses yakalama açılamadı"
     except Exception as e:

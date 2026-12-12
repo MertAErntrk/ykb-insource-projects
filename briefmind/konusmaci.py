@@ -224,6 +224,23 @@ def _birlesim(parcalar, a, b):
     return top
 
 
+def _cekirdek_ortusmeleri(ca3, cb3, bas, bit, tol, tasan):
+    """Karar için kullanılan iki banttan güvenilir, ayrık aday aralıkları."""
+    araliklar = []
+    for x1, y1, s1 in ca3:
+        for x2, y2, s2 in cb3:
+            a, b = max(x1, x2, bas), min(y1, y2, bit)
+            if b - a > tol and not (tasan(s1, bas, tol) or tasan(s2, bas, tol)):
+                araliklar.append((a, b))
+    sonuc = []
+    for a, b in sorted(araliklar):
+        if sonuc and a <= sonuc[-1][1]:
+            sonuc[-1][1] = max(sonuc[-1][1], b)
+        else:
+            sonuc.append([a, b])
+    return sonuc
+
+
 def _en_buyuk_kesisim(p1, p2, a, b):
     """Iki parca kumesinin [a, b] icindeki en uzun tek ortusmesi (sinir basina)."""
     en = 0.0
@@ -269,6 +286,7 @@ class _Satir:
 class Konusmaci:
     def __init__(self, ben=None, katilimcilar=(), esikler=None, olay_fn=None):
         self.ben = (ben or "").strip() or None
+        self.cakisma_araliklari = False
         self.esik = dict(VARSAYILAN_ESIKLER)
         if esikler:
             if isinstance(esikler.get("esikler"), dict):     # config sozlugunun tamami verildiyse
@@ -2371,7 +2389,11 @@ class Konusmaci:
             tasan = any(self._tasan_bant(sg, bas, tol) for sg in (sa_, sb_) if sg is not None)
             if en > tol and not tasan:
                 ad = "?" if ga == "?" and gb == "?" else f"{ga} / {gb}"
-                return self._karar(k, ad, g, "cakisma", gor, kapsama=kapsama, cakisma=True)
+                karar = self._karar(k, ad, g, "cakisma", gor, kapsama=kapsama, cakisma=True)
+                if self.cakisma_araliklari:
+                    karar["cakisma_araliklari"] = _cekirdek_ortusmeleri(
+                        ca3, cb3, bas, bit, tol, self._tasan_bant)
+                return karar
             # ortusme yalniz kaba (okuma boslugunda acilan / uzayan, ani gozlenmemis) banttan: sahte "ayni anda"
             # (yeniden cizim / gec satir / bosluk sonrasi bant onceki konusmacinin sozunu tasir). Metin esitlik bozucu,
             # yoksa cekirdegi klibi kapsayan tek kisi "Ad?" (tavan); ikisi de degilse sirali devir mantigi

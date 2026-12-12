@@ -188,7 +188,10 @@ def test_faz2_ipucu_terim_prompt_ve_stt_ayarlari_baglanir(qapp, tmp_path, monkey
     assert SahteSes.kw["ipucu_fn"]("loopback") == "prompt:x:Ayşe Demir,Burak Şahin"
     assert SahteSes.kw["ipucu_fn"]() == "prompt:x:Ayşe Demir,Burak Şahin"               # sifir argumanli cagri da calisir
     assert SahteSes.kw["stt_ipucu"] is False and SahteSes.kw["stt_repetition_penalty"] == 1.1
-    assert SahteSes.kw["esikler"] == {"hal_supheli": 0.4} and "cizelge_fn" not in SahteSes.kw
+    from konusmaci import VARSAYILAN_ESIKLER
+    beklenen = {k: VARSAYILAN_ESIKLER[k] for k in ("ses_defteri", "kurtarma", "mutabakat")}
+    assert SahteSes.kw["esikler"] == dict(beklenen, hal_supheli=0.4)
+    assert "cizelge_fn" not in SahteSes.kw
 
 
 def test_faz2_ipucu_varsayilan_acik_ve_davet_terimleri_hazirlanir(qapp, tmp_path, monkeypatch):

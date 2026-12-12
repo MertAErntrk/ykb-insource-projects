@@ -1506,6 +1506,10 @@ class Pencere(QtWidgets.QMainWindow):
         elif v.get("supheli"):                      # icsel halusinasyon supheli: soluk, nota girmez
             ek = ' <span style="color:#94A3B8;font-size:10px">[şüpheli — nota girmez]</span>'
             metin = f'<span style="color:#94A3B8">{metin}</span>'
+        if v.get("cakisma") and not v.get("supheli"):
+            for i, k in enumerate(v.get("kanallar") or (), 1):
+                ad = k["aday"] + "?" if k.get("aday") else f"Ses {i}"
+                metin += f'<br>↳ <b>{_h.escape(ad)}</b> · {_h.escape(k["text"])}'
         return f'<span style="color:#94A3B8;font-size:11px">{ts}</span> {kim_html}{ek}: {metin}'
 
     def _akis_ekle(self, v):

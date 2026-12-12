@@ -110,7 +110,14 @@ def ana_git(klasor, ts, pencere_sn=90):
     if not satirlar:
         return []
     en_yakin = min(satirlar, key=lambda s: abs(_sn(s.get("ts")) - hedef))
-    return [(s.get("ts"), gorunen_ad(s), s.get("text", ""), s is en_yakin) for s in satirlar]
+    sonuc = []
+    for s in satirlar:
+        sonuc.append((s.get("ts"), gorunen_ad(s), s.get("text", ""), s is en_yakin))
+        if s.get("cakisma") and not s.get("supheli"):
+            for i, k in enumerate(s.get("kanallar") or (), 1):
+                ad = k["aday"] + "?" if k.get("aday") else f"Ses {i}"
+                sonuc.append((s.get("ts"), ad, k["text"], False))
+    return sonuc
 
 
 def ara(sorgu, kok=None, en_fazla=200):

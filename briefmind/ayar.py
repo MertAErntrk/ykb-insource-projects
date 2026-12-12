@@ -34,6 +34,8 @@ SEMA = {
     "olcum_kaydi": ("bool", None, None), "stt_ipucu": ("bool", None, None),
     "uzun_pencere": ("bool", None, None), "ses_izi": ("bool", None, None), "ses_izi_model": ("str", None, None),
     "ses_izi_esik": ("sayi_veya_yok", 0.0, 1.0),
+    "ayristirma": ("bool", None, None), "ayristirma_url": ("str", None, None),
+    "ayristirma_kelime_zamani": ("bool", None, None), "ayristirma_nota_ekle": ("bool", None, None),
     "stt_repetition_penalty": ("sayi_veya_yok", 0.1, 3.0), "ca_bundle": ("str", None, None),
     "not_sablonu": ("str", None, None), "not_sablonu_surum": ("int", 0, 100), "birebir_taslak": ("bool", None, None),
     "saklama_gun": ("int", 0, 3650), "esikler": ("dict", None, None),
@@ -79,6 +81,8 @@ def varsayilanlar():
             "altyazi_turkce": True,           # altyazi bulununca konusulan dili Turkce yapmayi dene
             "olcum_kaydi": False,             # Faz 0 PoC: klip + altyazi okumalarini toplanti klasorune yaz
             "uzun_pencere": False,            # Faz 3: uzun pencere STT (olcumle acilir)
+            "ayristirma": False, "ayristirma_url": "",
+            "ayristirma_kelime_zamani": False, "ayristirma_nota_ekle": False,
             "ses_izi": False,                 # Faz 6: altyazisiz '?' satirlara ses izi (sherpa-onnx + model gerekir)
             "stt_ipucu": True,                # Whisper prompt'u: katilimci adlari + serinin <=20 terimi (dusuk RMS klibe gitmez)
             "stt_repetition_penalty": None,   # STT servisine repetition_penalty (None: gonderilmez; A/B icin 1.1 denenir)

@@ -1,5 +1,7 @@
 # BriefMind
 
+[İki uzak konuşmacıyı ayırma • kurulum, servis ve test](docs/SES_AYRISTIRMA.md) — varsayılan olarak kapalı.
+
 Microsoft Teams toplantılarını **yerel makinede** dinleyip (ses + canlı altyazı), kurum içi
 Whisper STT ve LLM servisleriyle yapılandırılmış toplantı notu üreten Windows masaüstü uygulaması.
 Varsayılan ayarlarda ses hiçbir yere kaydedilmez; yalnızca metin diske yazılır (isteğe bağlı kayıtlar için bkz. Gizlilik). Tüm işleme kurum içi servislerde yapılır.

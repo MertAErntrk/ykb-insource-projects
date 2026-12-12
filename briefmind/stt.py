@@ -349,6 +349,7 @@ class SttIstemci:
         self.zaman_asimi = zaman_asimi
         self.model = model or "whisper"
         self.api_key = api_key
+        self.kelime_zamani = False
         self.verbose = True                       # servis verbose_json bilmiyorsa json'a duser
 
     def _yeni_oturum(self):
@@ -403,6 +404,8 @@ class SttIstemci:
             if onceki and kalan >= 20:
                 prompt += " " + onceki[-kalan:]
             veri["prompt"] = prompt
+        if self.kelime_zamani and bicim == "verbose_json":
+            veri["timestamp_granularities[]"] = ["segment", "word"]
         if self.repetition_penalty is not None:
             veri["repetition_penalty"] = str(self.repetition_penalty)
         okuma = min(float(self.zaman_asimi), max(float(self.OKUMA_TABAN),
@@ -444,13 +447,19 @@ class SttIstemci:
         ipucu: Whisper prompt'u (katilimci adlari + ilgili terimler); bos ise prompt gitmez. onceki: ayni akisin onceki
         cumlesi, yalniz ipucu varsa prompt'un sonuna eklenir."""
         r = self._dayanikli_istek(ses, "verbose_json" if self.verbose else "json", onceki, ipucu)
+        if self.kelime_zamani and r.status_code in (400, 422):
+            self.kelime_zamani = False
+            r = self._dayanikli_istek(ses, "verbose_json", onceki, ipucu)
         if r.status_code == 400 and self.verbose:
             self.verbose = False
             r = self._dayanikli_istek(ses, "json", onceki, ipucu)
         r.raise_for_status()
         v = r.json()
-        return v.get("segments") or ([{"start": 0, "end": 0, "text": v.get("text", "")}]
-                                     if v.get("text") else [])
+        segmentler = v.get("segments") or ([{"start": 0, "end": 0, "text": v.get("text", "")}]
+                                           if v.get("text") else [])
+        if self.kelime_zamani and segmentler and v.get("words") and not any(z.get("words") for z in segmentler):
+            segmentler[0]["words"] = v["words"]
+        return segmentler
 
 
 # ---------------------------------------------------------------- STT kesintisi: yerel kuyruk

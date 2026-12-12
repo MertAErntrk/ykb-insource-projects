@@ -1,0 +1,9 @@
+torch==2.8.0
+torchaudio==2.8.0
+torchcodec==0.7.0
+speechbrain==1.0.3
+pyannote.audio==4.0.3
+huggingface-hub==0.36.2
+fastapi==0.121.3
+uvicorn==0.38.0
+numpy==2.2.6

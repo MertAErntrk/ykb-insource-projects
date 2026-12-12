@@ -255,6 +255,27 @@ class SesIzi:
             return None
         return self.karar_vektor(v)
 
+    def canli_ogren(self, satir):
+        with self._kilit:
+            return self.ogren(satir)
+
+    def kanal_adlari(self, kanallar, speaker):
+        """Sadece iki bağımsız, güçlü eşleşme Teams adaylarının ikisiyle de örtüşürse."""
+        adaylar = set(speaker.split(" / "))
+        if len(adaylar) != 2 or "?" in adaylar or len(kanallar[0]) < MIN_SN * ORNEK:
+            return None
+        with self._kilit:
+            if not all(self.merkezler.klip_sayisi(ad) >= self.min_klip for ad in adaylar):
+                return None
+            adlar = []
+            for x in kanallar:
+                v = self.cikarici.vektor(x)
+                karar = self.karar_vektor(v) if v is not None else None
+                if not karar:
+                    return None
+                adlar.append(karar["speaker"])
+            return adlar if set(adlar) == adaylar else None
+
     def karar_vektor(self, vektor):
         """Esik kurallari (saf): en iyi >= esik, ikinciye fark >= marj, en az iki kisi, en iyinin >= min_klip klibi."""
         sirali = self.merkezler.sirala(vektor)

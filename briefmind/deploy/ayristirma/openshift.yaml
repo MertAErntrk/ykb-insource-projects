@@ -1,0 +1,66 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: briefmind-ayristirma
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: briefmind-ayristirma}
+  template:
+    metadata:
+      labels: {app: briefmind-ayristirma}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: api
+          image: briefmind-ayristirma:1
+          ports:
+            - {containerPort: 8080, name: http}
+          env:
+            - name: BRIEFMIND_SEP_TOKEN
+              valueFrom:
+                secretKeyRef: {name: briefmind-ayristirma, key: token}
+            - {name: DEVICE, value: cpu}
+          resources:
+            requests: {cpu: "2", memory: 4Gi}
+            limits: {cpu: "4", memory: 10Gi}
+          startupProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+            seccompProfile: {type: RuntimeDefault}
+          volumeMounts:
+            - {name: modeller, mountPath: /models, readOnly: true}
+            - {name: gecici, mountPath: /tmp}
+      volumes:
+        - name: modeller
+          persistentVolumeClaim: {claimName: briefmind-modeller, readOnly: true}
+        - name: gecici
+          emptyDir: {sizeLimit: 2Gi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: briefmind-ayristirma
+spec:
+  selector: {app: briefmind-ayristirma}
+  ports:
+    - {port: 8080, targetPort: http, name: http}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: briefmind-ayristirma-egress
+spec:
+  podSelector:
+    matchLabels: {app: briefmind-ayristirma}
+  policyTypes: [Egress]
+  egress: []

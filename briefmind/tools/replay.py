@@ -280,6 +280,7 @@ class Faz1Hat(Hat):
             self.motor.terimleri_hazirla()                         # davet metninden terimler
         else:
             self.motor._isle = lambda veri, duzelt: None           # LLM yok: duzeltme/ozet atlanir
+        self.motor.konusmaci.cakisma_araliklari = True
         self.motor.yeniden_kes_fn = self._yeniden_kes
         self.servis = ses_mod.SesServisi("", olay_fn=self.motor.ses_olayi, esikler=self.ayar.get("esikler"), uzun_pencere=False)
         self.motor.ses_defteri_fn, self.motor.ses_sayac_fn = self.servis.etkinlik_al, self.servis.sayaclar   # isler.py ile ayni

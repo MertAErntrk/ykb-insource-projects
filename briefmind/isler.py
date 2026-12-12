@@ -391,6 +391,9 @@ class YakalamaIsi(QtCore.QThread):
             if not self.ses_servisi.baslat():                 # STT yokken de True (kesinti durumu); False: yakalama yok
                 self.ses_servisi = None
                 self._stt_yok("ses yakalama açılamadı")
+            elif self.ayar.get("ayristirma") is True:
+                import ayristirma
+                ayristirma.kur(self.motor, self.ses_servisi, self.ayar)
         except Exception as e:
             self.ses_servisi = None
             self.motor.yeniden_kes_fn = None

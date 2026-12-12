@@ -891,6 +891,8 @@ def satir_metni(s):
     kelimeleri) ⟨⟩ icinde: dayanak / sahip kaniti sayilmaz, LLM onlardan karar / aksiyon / sayi uretmez."""
     t = str(s.get("text") or "")
     if s.get("cakisma") and t.strip():
+        if s.get("kanal_notu") and len(s.get("kanallar") or []) == 2:
+            t = " / ".join(k["text"] for k in s["kanallar"])
         return SARMAL_AC + t.replace(SARMAL_AC, "").replace(SARMAL_KAPA, "") + SARMAL_KAPA
     return _uzun_isaretli(s)
 
@@ -991,6 +993,7 @@ class Motor:
         self._kurtarma_say = {"istek": 0, "iptal": 0}   # K3: kaçan söz kurtarma istekleri (yalniz sayi)
         self._kesim_say = {"istek": 0, "tamam": 0, "metin_reddi": 0, "bos_parca": 0, "bolunemedi": 0}
         self._mutabakat_say = {"yukselen": 0, "ad_degisen": 0, "hedefsiz": 0}   # K2 doldurur
+        self._ayristirma = None
         self.ses_izi = None                  # Faz 6 spike (config ses_izi, varsayilan kapali): ses_izi_kur ile baglanir
         self._satir_no = 0
         self._klip_satir = {}                # klip_no -> satir (karar, kesim; kapanmis parcadakiler dahil, tavanli)
@@ -1680,7 +1683,16 @@ class Motor:
                 "kapsama": bool(k.get("kapsama", True)), "spk_neden": k.get("neden"), "durum": "karar"}
         if hal:
             alan.update(hal)                             # cizelge_etkin / supheli (cizelge) / hal_puani degisimleri
+        if k.get("cakisma_araliklari") or satir.get("cakisma_araliklari"):
+            alan["cakisma_araliklari"] = k.get("cakisma_araliklari", []) if alan["cakisma"] else []
+        if satir.get("kanallar") and (not alan["cakisma"] or alan["speaker"] != satir["speaker"]
+                                     or alan.get("cakisma_araliklari") != satir.get("cakisma_araliklari")
+                                     or alan.get("supheli")):
+            alan.update(kanallar=[], kanal_notu=False)
+            self._kanal_ozeti(yer)
         satir.update(alan)
+        if self.ayristirma is not None and yer is not None:
+            self.ayristirma.ekle(satir)
         for ad in [a for a, v in alan.items() if v is None and a in ("cizelge_etkin", "supheli_neden")]:
             satir.pop(ad, None)                          # kalkan alanlar bellekte anahtar olarak da silinir
         if hal and hal.get("supheli_neden") == "cizelge":    # altyazi canliyken etkinlik yok: nota 'Bilinmeyen' girer
@@ -1694,6 +1706,40 @@ class Motor:
         if yer[2] is not None:
             self.log(f"  · kapanmış parça {yer[2]}: satır {satir['id']} konuşmacısı sonradan geldi")
         self._olay("satir_guncelle", dict(satir, gorunen=gorunen_ad(satir)))
+
+    @property
+    def ayristirma(self):
+        return self._ayristirma
+
+    @ayristirma.setter
+    def ayristirma(self, isci):
+        self.konusmaci.cakisma_araliklari = isci is not None
+        self._ayristirma = isci
+
+    def _kanal_ozeti(self, yer):
+        if yer is not None and yer[2] is not None:
+            no = yer[2]
+            self._parca_nesil[no] = self._parca_nesil.get(no, 0) + 1
+            self._ozet_kirli[no] = saat.simdi()
+
+    def kanal_yaz(self, imza, kanallar):
+        """Geç, silinmiş veya başka kişiye atanmış sonuç asıl metne dokunamaz."""
+        import ayristirma
+        with self._iz_kilit:
+            yer = self._satir_bul(imza[0])
+            if not yer or self.ayristirma is None or self.ayristirma.dur.is_set():
+                return False
+            s = yer[0][yer[1]]
+            if not ayristirma.uygun(s) or ayristirma.imza(s) != imza:
+                return False
+            alan = dict(kanallar=kanallar, kanal_notu=self.ayristirma.nota_ekle)
+            s.update(alan)
+            if alan["kanal_notu"]:
+                self._kanal_ozeti(yer)
+            self._degisti(yer[2])
+            self._jsonl(dict(alan, id=s["id"], guncelle=True))
+            self._olay("satir_guncelle", dict(s, gorunen=gorunen_ad(s)))
+            return True
 
     def _zaman_asimi(self, satir):
         """Karari gelmeyen satir (parca kapanisi zorlandi): '?' (konusmaci karari sonradan gelirse guncellenir)."""
@@ -2802,8 +2848,15 @@ class Motor:
                 if self._bekliyor_mu(s):
                     self._zaman_asimi(s)
             self.parca_kapat("bitiş", zorla=True)
-            self._ozetleri_yenile(hepsi=True)
-            self._cizelge_yaz()
+            if self.ayristirma is None:
+                self._ozetleri_yenile(hepsi=True)
+                self._cizelge_yaz()
+        if self.ayristirma is not None:
+            # Son kararların sonucunu beklerken motor kilidi serbest kalmalı.
+            self.ayristirma.kapat(bekle=4)
+            with self._iz_kilit:
+                self._ozetleri_yenile(hepsi=True)
+                self._cizelge_yaz()
         bekleyen = [i for i in self.isler if not i.done()]
         if bekleyen:
             self.log(f"{len(bekleyen)} parça işlemi bekleniyor...")
@@ -3029,6 +3082,8 @@ class Motor:
         return llm.toplantiya_sor(soru, bolumler, self.baglam(), sira=sira)
 
     def kapat(self):
+        if self.ayristirma is not None:
+            self.ayristirma.kapat()
         self.havuz.shutdown(wait=True)
         try:
             self.terimler.kaydet()
